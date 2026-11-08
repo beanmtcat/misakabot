@@ -72,8 +72,11 @@ class AiogramGateway:
         self.show_secondary_verification_username: bool = show_secondary_verification_username
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._admin_cache: dict[tuple[int, int], tuple[bool, float]] = {}
+        self._challenge_member_labels: dict[tuple[int, int, int], str] = {}
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
+        for key in [item for item in self._challenge_member_labels if item[:2] == (chat_id, message_id)]:
+            _ = self._challenge_member_labels.pop(key, None)
         _ = await self.bot.delete_message(chat_id, message_id)
 
     async def restrict_member(self, chat_id: int, user_id: int, minutes: int) -> None:
@@ -415,14 +418,12 @@ class AiogramGateway:
         _ = await self.bot.send_message(chat_id, OnboardingService.MANUAL_JOIN_WELCOME_TEXT)
 
     async def _group_challenge_member_label(
-        self, chat_id: int, user_id: int, username: str | None, display_name: str | None
+        self, chat_id: int, user_id: int, display_name: str | None
     ) -> str:
-        # Identity is wrapped in <code> so usernames and names that look like links or
-        # mentions are never clickable: the Bot must not advertise for spam accounts.
+        # The legacy setting controls whether to show a nickname. Never display
+        # @usernames here; profile buttons can still use them to open the member.
         if not self.show_secondary_verification_username:
             return f"<code>{user_id}</code>"
-        if username:
-            return f"<code>@{html.escape(username)}</code>（ID：{user_id}）"
         if display_name is None:
             try:
                 # One short attempt only: this runs during join floods.
@@ -490,7 +491,7 @@ class AiogramGateway:
         preparing: bool = False,
     ) -> int:
         member_label = await self._group_challenge_member_label(
-            chat_id, user_id, username, display_name
+            chat_id, user_id, display_name
         )
         message = await self.bot.send_message(
             chat_id,
@@ -512,6 +513,9 @@ class AiogramGateway:
             (datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes + 30)).isoformat(),
             verification_user_id=user_id,
         )
+        if len(self._challenge_member_labels) >= 512:
+            _ = self._challenge_member_labels.pop(next(iter(self._challenge_member_labels)), None)
+        self._challenge_member_labels[(chat_id, message.message_id, user_id)] = member_label
         return message.message_id
 
     async def update_group_vps_challenge(
@@ -529,9 +533,18 @@ class AiogramGateway:
         expires_at: str | None = None,
     ) -> None:
         """Replace the prompt after a wrong answer; the old buttons are already invalid."""
-        member_label = await self._group_challenge_member_label(
-            chat_id, user_id, username, display_name
-        )
+        label_key = (chat_id, message_id, user_id)
+        if (
+            display_name is None
+            and self.show_secondary_verification_username
+            and label_key in self._challenge_member_labels
+        ):
+            member_label = self._challenge_member_labels[label_key]
+        else:
+            member_label = await self._group_challenge_member_label(
+                chat_id, user_id, display_name
+            )
+            self._challenge_member_labels[label_key] = member_label
         try:
             _ = await self.bot.edit_message_text(
                 chat_id=chat_id,
@@ -558,6 +571,7 @@ class AiogramGateway:
         delete_after_seconds: int | None = None,
         welcome_channel_url: str | None = None,
     ) -> None:
+        _ = self._challenge_member_labels.pop((chat_id, message_id, user_id), None)
         keyboard_rows = self._member_info_keyboard(user_id, username).inline_keyboard
         if welcome_channel_url:
             keyboard_rows = [

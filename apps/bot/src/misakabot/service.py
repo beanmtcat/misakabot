@@ -54,16 +54,14 @@ class ModerationService:
                 verdict = await self.llm.judge(normalized, signals)
             except Exception as error:
                 logger.warning(
-                    "moderation.first_observed_llm_deferred chat_id=%s message_id=%s user_id=%s reason=%s",
+                    "moderation.first_observed_llm_failed_open chat_id=%s message_id=%s user_id=%s reason=%s",
                     incoming.chat_id,
                     incoming.message_id,
                     incoming.user_id,
                     error,
                 )
                 verdict = None
-            if verdict is None:
-                action, review = Action.NEEDS_REVIEW, ReviewStatus.PENDING
-            elif verdict.is_ad:
+            if verdict is not None and verdict.is_ad:
                 action, review = Action.NEEDS_REVIEW, ReviewStatus.PENDING
             else:
                 action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
@@ -101,16 +99,16 @@ class ModerationService:
             verdict = await self.llm.judge(normalized, signals)
         except Exception as error:
             logger.warning(
-                "moderation.llm_deferred chat_id=%s message_id=%s user_id=%s reason=%s",
+                "moderation.llm_failed_open chat_id=%s message_id=%s user_id=%s reason=%s",
                 incoming.chat_id,
                 incoming.message_id,
                 incoming.user_id,
                 error,
             )
             event_id = self.repository.record(
-                incoming, normalized, signals, None, Action.NEEDS_REVIEW, ReviewStatus.PENDING
+                incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED
             )
-            return ModerationOutcome(Action.NEEDS_REVIEW, None, signals, event_id)
+            return ModerationOutcome(Action.ALLOW, None, signals, event_id)
 
         # Kimi only classifies the message. It never deletes or bans a member:
         # every advertising verdict that meets the review threshold is sent to

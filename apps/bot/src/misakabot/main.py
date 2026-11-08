@@ -4,9 +4,11 @@ import asyncio
 import logging
 from contextlib import suppress
 from typing import Protocol
+from urllib.request import getproxies_environment
 
 import uvicorn
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
 
 from .audit_api import create_app
 from .bot_commands import register_bot_commands
@@ -14,6 +16,8 @@ from .config import Settings
 from .gateway import AiogramGateway
 from .handlers import build_dispatcher
 from .llm import (
+    GeminiGroupReplyClient,
+    GeminiModerationClient,
     GroupReplyClient,
     KimiCodingGroupReplyClient,
     KimiCodingModerationClient,
@@ -73,6 +77,16 @@ def build_moderation_client(settings: Settings) -> ModerationClient:
             api_key=settings.kimi_api_key,
             model=settings.kimi_model,
             base_url=settings.kimi_api_base_url,
+            reasoning_effort=settings.kimi_reasoning_effort or None,
+        )
+    if settings.llm_mode == "gemini":
+        if not (settings.gemini_api_base_url and settings.gemini_api_key and settings.gemini_model):
+            raise RuntimeError("GEMINI_API_BASE_URL, GEMINI_API_KEY and GEMINI_MODEL are required for LLM_MODE=gemini")
+        return GeminiModerationClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            base_url=settings.gemini_api_base_url,
+            reasoning_effort=settings.gemini_reasoning_effort or None,
         )
     raise RuntimeError(f"Unsupported LLM_MODE: {settings.llm_mode}")
 
@@ -81,6 +95,16 @@ def build_group_reply_client(settings: Settings) -> GroupReplyClient | None:
     """Build the optional conversational client without enabling general chat listening."""
     if not settings.bot_reply_enabled:
         return None
+    if settings.llm_mode == "gemini":
+        if not (settings.gemini_api_base_url and settings.gemini_api_key and settings.gemini_model):
+            # The moderation builder reports the startup configuration error.
+            return None
+        return GeminiGroupReplyClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            base_url=settings.gemini_api_base_url,
+            reasoning_effort=settings.gemini_reasoning_effort or None,
+        )
     if settings.llm_mode != "kimi_coding":
         logger.info("group_reply.disabled reason=llm_mode mode=%s", settings.llm_mode)
         return None
@@ -91,88 +115,130 @@ def build_group_reply_client(settings: Settings) -> GroupReplyClient | None:
         api_key=settings.kimi_api_key,
         model=settings.kimi_model,
         base_url=settings.kimi_api_base_url,
+        reasoning_effort=settings.kimi_reasoning_effort or None,
     )
+
+TELEGRAM_API_HOST = "api.telegram.org"
+
+
+def _no_proxy_matches(host: str, no_proxy: str) -> bool:
+    """curl-style NO_PROXY: "*", an exact host, or a domain suffix (with or without a dot)."""
+    for entry in no_proxy.split(","):
+        candidate = entry.strip().lower()
+        if candidate == "*":
+            return True
+        domain, separator, port = candidate.partition(":")
+        if separator and port and (not port.isdigit() or int(port) != 443):
+            continue
+        domain = domain.lstrip(".")
+        if domain and (host == domain or host.endswith(f".{domain}")):
+            return True
+    return False
+
+
+def telegram_proxy_url() -> str | None:
+    """Return HTTPS_PROXY for the Telegram API, honouring NO_PROXY.
+
+    httpx clients (LLM, Turnstile) read these variables themselves; aiogram's
+    aiohttp session does not, so the Bot gets the same proxy explicitly.
+    """
+    proxies = getproxies_environment()
+    proxy = (proxies.get("https") or "").strip()
+    if not proxy or _no_proxy_matches(TELEGRAM_API_HOST, proxies.get("no", "")):
+        return None
+    return proxy
+
+
+def build_bot(token: str) -> Bot:
+    proxy = telegram_proxy_url()
+    if proxy is None:
+        return Bot(token)
+    return Bot(token, session=AiohttpSession(proxy=proxy))
+
 
 async def run_bot(settings: Settings) -> None:
     configure_logging(settings.log_level)
     repository = build_runtime_repository(settings)
     repository.initialize()
-    bot = Bot(settings.telegram_bot_token)
-    bot_identity = await bot.get_me()
-    gateway = AiogramGateway(
-        bot,
-        repository,
-        show_secondary_verification_username=settings.secondary_verification_show_username,
-    )
-    service = ModerationService(
-        repository=repository,
-        gateway=gateway,
-        llm=build_moderation_client(settings),
-        review_threshold=settings.review_threshold,
-    )
-    onboarding = OnboardingService(
-        repository,
-        gateway,
-        settings.verification_ttl_minutes,
-        settings.join_verify_url,
-        settings.secondary_verification_ttl_minutes,
-        {
-            chat_id: settings.dmit_news_channel_url
-            for chat_id in settings.dmit_channel_group_ids
-            if settings.dmit_news_channel_url
-        },
-        JoinGuardPolicy(
-            burst_per_minute=settings.join_guard_burst_per_minute,
-            burst_per_five_minutes=settings.join_guard_burst_per_five_minutes,
-            lockdown_per_five_minutes=settings.join_guard_lockdown_per_five_minutes,
-            quiet_minutes=settings.join_guard_quiet_minutes,
-            repeat_cooldown_hours=settings.join_guard_repeat_cooldown_hours,
-        ),
-        settings.admin_user_ids,
-        secondary_verification_ban_hours=settings.secondary_verification_ban_hours,
-    )
-    _ = await onboarding.resume_pending_direct_join_challenges(settings.allowed_group_ids)
-    _ = await onboarding.resume_undelivered_group_challenges(settings.allowed_group_ids)
-    dispatcher = build_dispatcher(
-        bot,
-        service,
-        onboarding,
-        settings.allowed_group_ids,
-        settings.admin_user_ids,
-        settings.audit_web_app_url,
-        settings.dmit_knowledge_group_ids,
-        group_reply_client=build_group_reply_client(settings),
-        bot_user_id=bot_identity.id,
-        bot_username=bot_identity.username,
-    )
-    logger.info(
-        "bot.starting allowed_group_count=%s llm_mode=%s transport=%s group_reply_enabled=%s",
-        len(settings.allowed_group_ids),
-        settings.llm_mode,
-        settings.telegram_transport,
-        settings.bot_reply_enabled and settings.llm_mode == "kimi_coding",
-    )
-    if settings.telegram_transport == "webhook":
-        server = uvicorn.Server(
-            uvicorn.Config(
-                build_webhook_app(settings, bot, dispatcher, repository, onboarding),
-                host=settings.bot_api_host,
-                port=settings.bot_api_port,
-                access_log=True,
-            )
-        )
-        await server.serve()
-        return
-    await register_bot_commands(bot, settings.allowed_group_ids)
-    expiry_task = asyncio.create_task(verification_expiry_worker(
-        onboarding, gateway, allowed_group_ids=settings.allowed_group_ids
-    ))
+    bot = build_bot(settings.telegram_bot_token)
     try:
-        await _start_polling(dispatcher, bot)
+        bot_identity = await bot.get_me()
+        gateway = AiogramGateway(
+            bot,
+            repository,
+            show_secondary_verification_username=settings.secondary_verification_show_username,
+        )
+        service = ModerationService(
+            repository=repository,
+            gateway=gateway,
+            llm=build_moderation_client(settings),
+            review_threshold=settings.review_threshold,
+        )
+        onboarding = OnboardingService(
+            repository,
+            gateway,
+            settings.verification_ttl_minutes,
+            settings.join_verify_url,
+            settings.secondary_verification_ttl_minutes,
+            {
+                chat_id: settings.dmit_news_channel_url
+                for chat_id in settings.dmit_channel_group_ids
+                if settings.dmit_news_channel_url
+            },
+            JoinGuardPolicy(
+                burst_per_minute=settings.join_guard_burst_per_minute,
+                burst_per_five_minutes=settings.join_guard_burst_per_five_minutes,
+                lockdown_per_five_minutes=settings.join_guard_lockdown_per_five_minutes,
+                quiet_minutes=settings.join_guard_quiet_minutes,
+                repeat_cooldown_hours=settings.join_guard_repeat_cooldown_hours,
+            ),
+            settings.admin_user_ids,
+            secondary_verification_ban_hours=settings.secondary_verification_ban_hours,
+        )
+        _ = await onboarding.resume_pending_direct_join_challenges(settings.allowed_group_ids)
+        _ = await onboarding.resume_undelivered_group_challenges(settings.allowed_group_ids)
+        dispatcher = build_dispatcher(
+            bot,
+            service,
+            onboarding,
+            settings.allowed_group_ids,
+            settings.admin_user_ids,
+            settings.audit_web_app_url,
+            settings.dmit_knowledge_group_ids,
+            group_reply_client=build_group_reply_client(settings),
+            bot_user_id=bot_identity.id,
+            bot_username=bot_identity.username,
+        )
+        logger.info(
+            "bot.starting allowed_group_count=%s llm_mode=%s transport=%s group_reply_enabled=%s",
+            len(settings.allowed_group_ids),
+            settings.llm_mode,
+            settings.telegram_transport,
+            settings.bot_reply_enabled and settings.llm_mode in {"kimi_coding", "gemini"},
+        )
+        if settings.telegram_transport == "webhook":
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    build_webhook_app(settings, bot, dispatcher, repository, onboarding),
+                    host=settings.bot_api_host,
+                    port=settings.bot_api_port,
+                    access_log=True,
+                )
+            )
+            await server.serve()
+            return
+        await register_bot_commands(bot, settings.allowed_group_ids)
+        expiry_task = asyncio.create_task(verification_expiry_worker(
+            onboarding, gateway, allowed_group_ids=settings.allowed_group_ids
+        ))
+        try:
+            await _start_polling(dispatcher, bot)
+        finally:
+            _ = expiry_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await expiry_task
     finally:
-        _ = expiry_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await expiry_task
+        await bot.session.close()
 
 
 def main() -> None:

@@ -135,6 +135,11 @@ def build_message_router(
                         error,
                     )
                 return
+            if outcome is not None and outcome.verdict is None and (
+                outcome.signals.is_suspicious or outcome.signals.requires_semantic_review
+            ):
+                # Do not spend a conversational LLM call when moderation failed open.
+                return
             await replies.handle(message)
 
     _ = router.message.register(moderate_incoming)

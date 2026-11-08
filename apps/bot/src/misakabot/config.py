@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from .llm import GEMINI_API_BASE_URL, GEMINI_REASONING_EFFORTS, KIMI_REASONING_EFFORTS
+
 
 def _csv_ints(value: str) -> frozenset[int]:
     return frozenset(int(item.strip()) for item in value.split(",") if item.strip())
@@ -33,6 +35,12 @@ class Settings:
     kimi_api_base_url: str = "https://api.kimi.com/coding/v1"
     kimi_api_key: str = ""
     kimi_model: str = ""
+    # Empty keeps each provider's default thinking level (Kimi K3.1 Pro: "max").
+    kimi_reasoning_effort: str = ""
+    gemini_api_base_url: str = GEMINI_API_BASE_URL
+    gemini_api_key: str = ""
+    gemini_model: str = ""
+    gemini_reasoning_effort: str = ""
     verification_ttl_minutes: int = 5
     secondary_verification_ttl_minutes: int = 2
     secondary_verification_ban_hours: int = 1
@@ -51,6 +59,12 @@ class Settings:
     def __post_init__(self) -> None:
         if not 0 <= self.secondary_verification_ban_hours <= 8784:
             raise ValueError("SECONDARY_VERIFICATION_BAN_HOURS must be 0..8784 (0 = permanent)")
+        for name, value, allowed in (
+            ("KIMI_REASONING_EFFORT", self.kimi_reasoning_effort, KIMI_REASONING_EFFORTS),
+            ("GEMINI_REASONING_EFFORT", self.gemini_reasoning_effort, GEMINI_REASONING_EFFORTS),
+        ):
+            if value and value not in allowed:
+                raise ValueError(f"{name} must be empty or one of: {', '.join(sorted(allowed))}")
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -91,6 +105,11 @@ class Settings:
             kimi_api_base_url=os.environ.get("KIMI_API_BASE_URL", "https://api.kimi.com/coding/v1"),
             kimi_api_key=os.environ.get("KIMI_API_KEY", ""),
             kimi_model=os.environ.get("KIMI_MODEL", ""),
+            kimi_reasoning_effort=os.environ.get("KIMI_REASONING_EFFORT", "").strip().lower(),
+            gemini_api_base_url=os.environ.get("GEMINI_API_BASE_URL", GEMINI_API_BASE_URL),
+            gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
+            gemini_model=os.environ.get("GEMINI_MODEL", ""),
+            gemini_reasoning_effort=os.environ.get("GEMINI_REASONING_EFFORT", "").strip().lower(),
             verification_ttl_minutes=int(os.environ.get("JOIN_VERIFICATION_TTL_MINUTES", "5")),
             secondary_verification_ttl_minutes=int(
                 os.environ.get("SECONDARY_VERIFICATION_TTL_MINUTES", "2")

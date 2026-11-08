@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import httpx
+
 from misakabot.domain import Action, MessageInput, ModerationVerdict, ReviewStatus
 from misakabot.llm import RuleBasedModerationClient
 from misakabot.repository import AuditRepository
@@ -214,7 +216,7 @@ class ModerationServiceTests(unittest.TestCase):
         self.assertEqual(outcome.action, Action.NEEDS_REVIEW)
         self.assertEqual(gateway.calls, [])
 
-    def test_first_observed_llm_failure_requires_review(self) -> None:
+    def test_first_observed_llm_failure_is_silently_allowed(self) -> None:
         class FailingClient:
             async def judge(self, message: object, signals: object) -> ModerationVerdict:
                 raise TimeoutError("provider timeout")
@@ -230,8 +232,41 @@ class ModerationServiceTests(unittest.TestCase):
                     force_llm_review=True,
                 )
             )
-        self.assertEqual(outcome.action, Action.NEEDS_REVIEW)
+            stored = repository.query_one(
+                "SELECT action,review_status,verdict_json FROM moderation_events WHERE id=%s", (outcome.event_id,),
+            )
+        self.assertEqual(outcome.action, Action.ALLOW)
+        self.assertEqual(stored, {"action": "allow", "review_status": "not_required", "verdict_json": None})
+        self.assertIsNone(outcome.verdict)
         self.assertEqual(gateway.calls, [])
+
+    def test_model_failure_allows_suspicious_and_semantic_messages_without_review(self) -> None:
+        class FailingClient:
+            def __init__(self, error):
+                self.error = error
+
+            async def judge(self, message, signals):
+                raise self.error
+
+        for text in ("出 微信号 抖音号 快手号 QQ号", "搞定 GPT-Plus、Kiro、Claude，任何都能付费"):
+            for force_review in (False, True):
+                for error in (TimeoutError("provider timeout"), httpx.ConnectError("connection refused"), ValueError("invalid response")):
+                    with self.subTest(text=text, forced=force_review, error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                        repository = AuditRepository(Path(directory) / "audit.sqlite3")
+                        repository.initialize()
+                        gateway = FakeGateway()
+                        service = ModerationService(repository, gateway, FailingClient(error))
+                        outcome = asyncio.run(service.moderate(
+                            MessageInput(chat_id=-1001, message_id=50, user_id=17, text=text),
+                            force_llm_review=force_review,
+                        ))
+                        self.assertEqual(outcome.action, Action.ALLOW)
+                        self.assertIsNone(outcome.verdict)
+                        self.assertEqual(gateway.calls, [])
+                        stored = repository.query_one(
+                            "SELECT action,review_status,verdict_json FROM moderation_events WHERE id=%s", (outcome.event_id,),
+                        )
+                        self.assertEqual(stored, {"action": "allow", "review_status": "not_required", "verdict_json": None})
 
     def test_pending_review_can_only_be_claimed_once_and_records_admin_decision(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

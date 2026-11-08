@@ -220,6 +220,30 @@ class HandlerRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.service.moderate.assert_awaited_once()
         self.client.reply.assert_not_awaited()
 
+    async def test_moderation_outage_does_not_send_ad_review_or_touch_messages(self) -> None:
+        class FailingClient:
+            async def judge(self, message, signals):
+                raise TimeoutError("Kimi unavailable")
+
+        self.service.llm = FailingClient()
+        self.service.moderate = ModerationService.moderate.__get__(self.service)
+        self.gateway.send_moderation_review = AsyncMock()
+        self.gateway.delete_message = AsyncMock()
+        self.gateway.restrict_member = AsyncMock()
+        self.gateway.ban_member = AsyncMock()
+        self.session.reset_mock()
+        await self.feed_message("大家好", message_id=42)
+        await self.feed_message("出 微信号 抖音号 快手号 QQ号", message_id=43)
+        await self.feed_message("猫猫 出 微信号 抖音号 快手号 QQ号", message_id=44)
+        self.gateway.send_moderation_review.assert_not_awaited()
+        self.gateway.delete_message.assert_not_awaited()
+        self.gateway.restrict_member.assert_not_awaited()
+        self.gateway.ban_member.assert_not_awaited()
+        self.client.reply.assert_not_awaited()
+        self.assertEqual(self.sent_methods(), [])
+        rows = self.repository.query_all("SELECT action,review_status FROM moderation_events ORDER BY id")
+        self.assertEqual(rows, [{"action": "allow", "review_status": "not_required"}] * 3)
+
     async def test_member_update_invalidates_cache_and_is_subscribed(self) -> None:
         self.assertIn("chat_member", self.dispatcher.resolve_used_update_types())
         self.gateway._admin_cache[(-100, 42)] = (True, float("inf"))

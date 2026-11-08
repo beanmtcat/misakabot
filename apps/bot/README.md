@@ -84,6 +84,17 @@ docker compose --profile audit up -d --build  # 同时启动本机审计 API
 ./deploy.sh all    # 所有应用服务
 ```
 
+若构建报 `additional privileges requested: pass "--allow=network.host"`，说明主机网络构建缺少权限。部署脚本已使用 Compose 导出构建计划，再通过 Buildx Bake 显式授权，并在启动时传入 `--no-build`。在服务器项目根目录手动更新 Bot 可执行
+
+```bash
+set -o pipefail
+docker compose build --print misaka-bot | docker buildx bake --file - --allow=network.host --load
+docker compose up -d --no-build --no-deps --force-recreate misaka-bot
+docker compose logs --tail=100 -f misaka-bot
+```
+
+以上命令需逐条执行，构建成功后再启动。`--allow` 应传给 `docker buildx bake`，不能传给 `docker compose up`。本地 `deploy.sh` 是被 Git 忽略的个人部署文件，仓库同时保留此处手动部署步骤。
+
 Compose 的配置值直接写在 [compose.yaml](compose.yaml)；启动前请把 `TELEGRAM_BOT_TOKEN`、群组与管理员 ID，以及所用大模型的 Key/模型名替换为真实值。不要将包含真实密钥的 Compose 文件提交到公开仓库。
 
 运行中的服务加入现有 `docker_default` 网络；镜像构建阶段使用 Docker 的 `host` 网络模式。构建网络模式不能填写 Docker 网络名。
@@ -96,7 +107,7 @@ Compose 的配置值直接写在 [compose.yaml](compose.yaml)；启动前请把 
 
 群组应将机器人设为管理员，并授予删消息、限制成员、封禁成员和邀请成员权限；在 BotFather 关闭 Group Privacy，确保机器人能收到普通消息与成员加入事件。直接入群会先限言并在群内发送行业黑话选择题；开启“需批准加入”的邀请链接时，则先通过私聊 Mini App 验证后批准入群，再完成群内选择题。
 
-入群二次验证默认在题卡中显示 `@username + 用户 ID`；没有用户名时显示昵称和用户 ID。昵称会去掉控制字符、链接、域名和 `@`，最多保留 20 字；用户名和昵称都以等宽文本显示、不可点击，避免 Bot 替广告号展示可点击的推广信息。昵称优先取自入群事件或入群申请记录，取不到时只查询一次；查询失败仍显示用户 ID 并正常发送验证。设置 `SECONDARY_VERIFICATION_SHOW_USERNAME=false` 时只显示用户 ID。
+入群二次验证默认在题卡中显示昵称和用户 ID，不显示 `@用户名`。昵称会去掉控制字符、链接、域名和 `@`，最多保留 20 字，以等宽文本显示、不可点击，避免 Bot 替广告号展示可点击的推广信息。昵称优先取自入群事件或入群申请记录，取不到时只查询一次；查询失败仍显示用户 ID 并正常发送验证。兼容原设置名称：`SECONDARY_VERIFICATION_SHOW_USERNAME=false` 时仍只显示用户 ID；查看资料按钮不受影响。
 
 二次验证题发送失败时，成员保持待验证，后台会重试；未成功记录题卡不会触发答题超时移除。为避免与正在进行的 Telegram 请求冲突，发送尝试超过两分钟后才进入恢复队列，后台每 30 秒扫描。题卡送达时才开始答题计时；超过原截止时间 30 分钟仍无法送达（例如成员已退群或 Bot 失去发言权限）时停止重试，按超时处理。管理员已完成的验证不会被恢复任务重新开启。
 
@@ -109,6 +120,18 @@ Compose 的配置值直接写在 [compose.yaml](compose.yaml)；启动前请把 
 若需要恢复误封用户，由当前群的 Telegram 管理员在受管群发送 `/unban <Telegram 用户 ID>`，或回复目标用户消息发送 `/unban`。该命令会同时解除本群 Telegram 封禁和该用户的本地永久黑名单；用户之后需重新申请入群，才会再次收到私聊验证。
 
 “需批准加入”模式的验证页为 `/join-verify/`。在 Cloudflare Turnstile 创建此域名对应的小组件后，将公开的 Site Key 填入 `TURNSTILE_SITE_KEY`、服务器 Secret Key 填入 `TURNSTILE_SECRET_KEY`；前者可出现在浏览器，后者绝不可放入前端或公开仓库。
+
+### 出站代理
+
+Bot 的出站请求可统一交给 HTTP 代理（例如 clash，由代理自己分流）：在 Bot 容器设置 `HTTPS_PROXY`、`HTTP_PROXY`，并用 `NO_PROXY` 排除内部地址。
+
+```yaml
+HTTP_PROXY: http://clash:7890
+HTTPS_PROXY: http://clash:7890
+NO_PROXY: localhost,127.0.0.1,postgres
+```
+
+Kimi、Gemini、Turnstile 等 httpx 请求会直接读取这些变量；aiogram 不读取环境变量，启动时会把 `HTTPS_PROXY` 显式交给访问 Telegram API 的会话（依赖 `aiogram[proxy]` 扩展）。`NO_PROXY` 中包含 `api.telegram.org` 时，Telegram 请求保持直连。Telegram 推送给 Webhook 的入站请求不受影响。Bot 容器内的 `127.0.0.1` 是容器自身：代理在 `docker_default` 网络的容器中时，请填写容器名，并确认代理允许来自其他容器的连接（clash 需开启 `allow-lan`）。
 
 ## 运行日志
 
@@ -150,7 +173,47 @@ BOT_REPLY_ENABLED=true # 仅在 @Bot 或回复 Bot 消息时调用 Kimi 回复
 
 Kimi Code 与 Moonshot Open Platform 是两个独立入口；这里使用 Kimi Code 的 Coding API 基址。模型名不硬编码，避免把账号未开通的模型写死。入群验证通过只证明操作 Telegram 账号的控制权，并不把账号视为可信；程序控制账号可潜伏，因此首次实际发言才开始新成员的内容与行为画像审查。
 
-当 `LLM_MODE=kimi_coding` 且 `BOT_REPLY_ENABLED=true` 时，Bot 只会在允许群组内被 `@Bot` 提及、或有人回复 Bot 的消息时调用 Kimi 生成简短回复。广告审核优先执行；消息被隔离、待复核或封禁时不会再获得聊天回复。
+使用 Google Gemini API（审核和群聊回复使用同一模型）
+
+```env
+LLM_MODE=gemini
+GEMINI_API_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+GEMINI_API_KEY=你的_Google_AI_Studio_API_Key
+GEMINI_MODEL=填写账号可用的文本模型名称
+BOT_REPLY_ENABLED=true
+```
+
+Gemini 使用 [Google 官方 OpenAI 兼容接口](https://ai.google.dev/gemini-api/docs/openai)，无需安装额外 SDK。审核使用 JSON Schema 结构化输出并在本地验证结果，群聊回复复用现有角色、PG 会话、成员授权记忆和 DMIT 知识库。请求保留重试及总超时限制，日志会显示实际提供方和模型。模型名称必须显式填写，启动时会检查当前提供方的必需配置，不要求填写其他提供方的 Key。
+
+### 思考强度
+
+审核和群聊回复默认不传思考参数，按各模型自己的默认行为思考。需要调整时分别设置：
+
+| 变量 | 可选值 | 留空时 |
+| --- | --- | --- |
+| `KIMI_REASONING_EFFORT` | `low`、`high`、`max` | K3.1 Pro 默认 `max` |
+| `GEMINI_REASONING_EFFORT` | `none`、`minimal`、`low`、`medium`、`high` | 模型默认（多为动态思考） |
+
+设置后会作为请求里的 `reasoning_effort` 字段发送，同一提供方的审核和群聊回复共用一个值。不在上表里的值启动时直接报错。表中只是提供方接受的全部取值，具体模型可能只支持其中一部分：例如 Gemini 的 `none`（关闭思考）只适用于 2.5 系列，部分新版 Flash 不支持 `minimal`；`gemini-flash-latest` 指向的模型会随 Google 发布而切换。模型不支持时接口返回 400，`llm.request_failed` 日志会给出原因，此时审核静默放行、群聊回复失败。思考越多耗时越长：单次请求超时为 15 秒，提高到 `high` / `max` 前请先观察 `llm.*.request` 与响应日志的耗时。请求日志会记录当前生效的 `reasoning_effort`，未设置时显示 `default`。
+
+调用失败时，`llm.request_failed` 会记录 HTTP 状态及提供方的错误码、状态和简短原因，支持 Google 返回对象或数组形式的错误，并过滤请求密钥、忽略额外详情、限制日志长度。400 属于请求或使用条件错误，不会盲目重试。若出现 `FAILED_PRECONDITION` 和 `User location is not supported for the API use.`，需检查调用服务器的出口是否属于 [Gemini 支持地区](https://ai.google.dev/gemini-api/docs/available-regions)。原生 `generateContent` 也可能受到相同地区限制，切换报文格式不能解除该限制。
+
+`compose.example.yaml` 已映射上述变量。已有 `compose.yaml` 若仍写死 `LLM_MODE`，需要在 Bot 的环境变量部分同步加入
+
+```yaml
+LLM_MODE: ${LLM_MODE:-kimi_coding}
+KIMI_REASONING_EFFORT: ${KIMI_REASONING_EFFORT:-}
+GEMINI_API_BASE_URL: ${GEMINI_API_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+GEMINI_MODEL: ${GEMINI_MODEL:-}
+GEMINI_REASONING_EFFORT: ${GEMINI_REASONING_EFFORT:-}
+```
+
+若旧 Compose 用 `${KIMI_API_KEY:?…}` 或 `${LLM_API_KEY:?…}` 强制要求其他提供方密钥，也需改为 `${KIMI_API_KEY:-}` 和 `${LLM_API_KEY:-}`，由 Bot 按当前 `LLM_MODE` 检查所需密钥。修改后重建 Bot 容器才会生效。
+
+当 `LLM_MODE` 为 `kimi_coding` 或 `gemini` 且 `BOT_REPLY_ENABLED=true` 时，Bot 只会在允许群组内被 `@Bot` 提及、回复 Bot 消息或使用已有唤醒词“猫猫”时生成简短回复。私聊不启用对话。广告审核优先执行，消息被隔离、待复核或封禁时不会再获得聊天回复。
+
+审核模型调用失败（例如连接失败、超时或返回无效结果）时静默放行：保留原消息、不发送广告提示或管理员复核卡，也不禁言/封禁。后台仍记录调用失败日志，审计事件保存为“已放行、无需复核”，不伪造模型裁决。首次发言与后续疑似广告消息均采用此策略；模型成功返回广告裁决时仍按正常复核流程处理。
 
 ## DMIT 官方知识库
 

@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from typing import Protocol, TypeGuard
 
 import httpx
-from pydantic import BaseModel, Field, StrictBool, field_validator
+from pydantic import BaseModel, Field, StrictBool, TypeAdapter, field_validator
+from typing_extensions import override
 
 from .domain import ModerationVerdict, NormalizedMessage, SuspicionSignals
 from .signals import FORCED_FIRST_OBSERVED_REASON
@@ -27,6 +28,11 @@ def telegram_plain_text(text: str) -> str:
 logger.addHandler(logging.NullHandler())
 
 LLM_RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+# Accepted top-level `reasoning_effort` values. Support also varies per model
+# (e.g. "none" only on Gemini 2.5); an unsupported value is a 400 that is logged.
+GEMINI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+KIMI_REASONING_EFFORTS = frozenset({"low", "high", "max"})
 
 
 class _CompletionMessage(BaseModel):
@@ -79,6 +85,52 @@ def _reply_content(response: httpx.Response) -> str:
     return _CompletionResponse.model_validate_json(response.content).choices[0].message.content
 
 
+class _ProviderError(BaseModel):
+    code: str | int | None = None
+    status: str | None = None
+    type: str | None = None
+    message: str | None = ""
+
+
+class _ProviderErrorEnvelope(BaseModel):
+    error: _ProviderError | str
+
+
+_PROVIDER_ERRORS: TypeAdapter[_ProviderErrorEnvelope | list[_ProviderErrorEnvelope]] = TypeAdapter(
+    _ProviderErrorEnvelope | list[_ProviderErrorEnvelope]
+)
+
+
+def _provider_error_summary(response: httpx.Response, headers: Mapping[str, str]) -> str:
+    """Log bounded provider diagnostics, never response details or auth credentials."""
+    try:
+        parsed = _PROVIDER_ERRORS.validate_json(response.content)
+    except ValueError:
+        return "unavailable"
+    envelopes = parsed if isinstance(parsed, list) else [parsed]
+    summaries: list[dict[str, str | int | None]] = []
+    for envelope in envelopes[:3]:
+        error = envelope.error
+        if isinstance(error, str):
+            summaries.append({"message": error})
+        else:
+            summaries.append({
+                "code": error.code, "status": error.status,
+                "type": error.type, "message": error.message or "",
+            })
+    # Some gateways echo a credential in the message. Redact before truncating,
+    # and JSON-encode controls so the response cannot insert extra log lines.
+    summary = json.dumps(summaries, ensure_ascii=False)
+    for name, value in headers.items():
+        if name.casefold() in {"authorization", "x-goog-api-key", "x-api-key"} and value:
+            credential = re.sub(r"(?i)^bearer\s+", "", value).strip()
+            if credential:
+                summary = summary.replace(credential, "[REDACTED]")
+    summary = re.sub(r"AIza[\w-]+", "[REDACTED]", summary)
+    summary = re.sub(r"(?i)Bearer\s+[^\s\"\\]+", "Bearer [REDACTED]", summary)
+    return summary[:1200]
+
+
 async def _post_with_retry(
     client: httpx.AsyncClient,
     url: str,
@@ -98,6 +150,12 @@ async def _post_with_retry(
             status_code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
             retryable = status_code is None or status_code in {408, 429} or status_code >= 500
             if delay is None or not retryable:
+                if isinstance(error, httpx.HTTPStatusError):
+                    logger.warning(
+                        "llm.request_failed status_code=%s provider_error=%s",
+                        status_code,
+                        _provider_error_summary(error.response, headers),
+                    )
                 raise
             logger.warning(
                 "llm.request_retry attempt=%s delay_seconds=%s status_code=%s error=%s",
@@ -175,11 +233,17 @@ class OpenAICompatibleModerationClient:
         api_key: str,
         model: str,
         transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.base_url: str = base_url.rstrip("/")
         self.api_key: str = api_key
         self.model: str = model
         self.transport: httpx.AsyncBaseTransport | None = transport
+        # None omits the field, leaving the provider's own default thinking level.
+        self.reasoning_effort: str | None = reasoning_effort
+
+    def _response_format(self) -> Mapping[str, object]:
+        return {"type": "json_object"}
 
     async def judge(
         self,
@@ -189,7 +253,7 @@ class OpenAICompatibleModerationClient:
         payload = {
             "model": self.model,
             "temperature": self.temperature,
-            "response_format": {"type": "json_object"},
+            "response_format": self._response_format(),
             "messages": [
                 {
                     "role": "system",
@@ -222,10 +286,13 @@ class OpenAICompatibleModerationClient:
                 },
             ],
         }
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
         logger.info(
-            "llm.moderation.request provider=%s model=%s text_length=%s signal_score=%s",
+            "llm.moderation.request provider=%s model=%s reasoning_effort=%s text_length=%s signal_score=%s",
             self.__class__.__name__,
             self.model,
+            self.reasoning_effort or "default",
             len(message.raw_text),
             signals.score,
         )
@@ -273,24 +340,63 @@ class KimiCodingModerationClient(OpenAICompatibleModerationClient):
         model: str,
         base_url: str = "https://api.kimi.com/coding/v1",
         transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
-        super().__init__(base_url=base_url, api_key=api_key, model=model, transport=transport)
+        super().__init__(
+            base_url=base_url, api_key=api_key, model=model, transport=transport,
+            reasoning_effort=reasoning_effort,
+        )
 
 
-class KimiCodingGroupReplyClient:
-    """Small, context-limited Kimi responder for explicit group mentions/replies."""
+class GeminiModerationClient(OpenAICompatibleModerationClient):
+    """Google Gemini API via its officially supported OpenAI-compatible endpoint."""
+
+    temperature: int = 1
 
     def __init__(
         self,
         api_key: str,
         model: str,
-        base_url: str = "https://api.kimi.com/coding/v1",
+        base_url: str = GEMINI_API_BASE_URL,
         transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url, api_key=api_key, model=model, transport=transport,
+            reasoning_effort=reasoning_effort,
+        )
+
+    @override
+    def _response_format(self) -> Mapping[str, object]:
+        schema = _ModerationResponse.model_json_schema()
+        schema["required"] = list(_ModerationResponse.model_fields)
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "moderation_verdict",
+                "schema": schema,
+            },
+        }
+
+
+class OpenAICompatibleGroupReplyClient:
+    """Context-limited responder shared by compatible providers."""
+
+    provider: str = "openai_compatible"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.api_key: str = api_key
         self.model: str = model
         self.base_url: str = base_url.rstrip("/")
         self.transport: httpx.AsyncBaseTransport | None = transport
+        self.reasoning_effort: str | None = reasoning_effort
         self.request_timeout_seconds: float = 15.0
         self.total_request_budget_seconds: float = 35.0
 
@@ -332,13 +438,17 @@ class KimiCodingGroupReplyClient:
         messages.append({"role": "user", "content": json.dumps(context, ensure_ascii=False)})
         payload = {
             "model": self.model,
-            # Kimi Coding Plan's k3 endpoint currently only accepts temperature=1.
+            # Compatible with Kimi Coding and Gemini's default sampling temperature.
             "temperature": 1,
             "messages": messages,
         }
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
         logger.info(
-            "llm.group_reply.request provider=kimi_coding model=%s user_text_length=%s has_replied_context=%s context_messages=%s memories=%s knowledge_entries=%s",
+            "llm.group_reply.request provider=%s model=%s reasoning_effort=%s user_text_length=%s has_replied_context=%s context_messages=%s memories=%s knowledge_entries=%s",
+            self.provider,
             self.model,
+            self.reasoning_effort or "default",
             len(user_message),
             replied_message is not None,
             len(conversation),
@@ -360,8 +470,47 @@ class KimiCodingGroupReplyClient:
             raise ValueError("LLM reply is empty")
         answer = telegram_plain_text(content)[:3000]
         logger.info(
-            "llm.group_reply.response provider=kimi_coding model=%s reply_length=%s",
+            "llm.group_reply.response provider=%s model=%s reply_length=%s",
+            self.provider,
             self.model,
             len(answer),
         )
         return answer
+
+
+class KimiCodingGroupReplyClient(OpenAICompatibleGroupReplyClient):
+    """Kimi Coding responder for explicit group mentions/replies."""
+
+    provider: str = "kimi_coding"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.kimi.com/coding/v1",
+        transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        super().__init__(
+            api_key=api_key, model=model, base_url=base_url, transport=transport,
+            reasoning_effort=reasoning_effort,
+        )
+
+
+class GeminiGroupReplyClient(OpenAICompatibleGroupReplyClient):
+    """Gemini responder using the same bounded context, memory and knowledge prompt."""
+
+    provider: str = "gemini"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str = GEMINI_API_BASE_URL,
+        transport: httpx.AsyncBaseTransport | None = None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        super().__init__(
+            api_key=api_key, model=model, base_url=base_url, transport=transport,
+            reasoning_effort=reasoning_effort,
+        )

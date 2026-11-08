@@ -187,6 +187,17 @@ class MissingMemberLookupGateway(FakeGateway):
 
 
 class OnboardingServiceTests(unittest.TestCase):
+    def test_second_stage_uses_stored_nickname_even_when_applicant_has_username(self) -> None:
+        request = JoinRequestInput(
+            chat_id=-100123, user_id=42, user_chat_id=4200,
+            username="member_name", display_name="入群昵称", requested_at=datetime.now(timezone.utc),
+        )
+        pending = asyncio.run(self.service.start(request))
+        token = parse_qs(urlparse(pending.callback_data).query)["session"][0]
+        with patch.object(self.gateway, "send_group_vps_challenge", wraps=self.gateway.send_group_vps_challenge) as send:
+            self.assertTrue(asyncio.run(self.service.verify_token(token, 42)).accepted)
+        self.assertEqual(send.await_args.kwargs["display_name"], "入群昵称")
+
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.repository = AuditRepository(Path(self.tempdir.name) / "audit.sqlite3")

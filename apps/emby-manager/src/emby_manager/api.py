@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -398,15 +399,6 @@ def create_app(
             ),
             asyncio.create_task(
                 _periodic_sync(
-                    "series",
-                    settings.series_sync_interval_seconds,
-                    run_series_sync,
-                    stop_event,
-                    run_immediately=False,
-                )
-            ),
-            asyncio.create_task(
-                _periodic_sync(
                     "watch_logs", settings.watch_sync_interval_seconds, run_watch_sync, stop_event
                 )
             ),
@@ -434,6 +426,17 @@ def create_app(
                     )
                 )
             )
+        # Queue the full series/episode scan after fast startup syncs have claimed sync_lock.
+        tasks.append(
+            asyncio.create_task(
+                _periodic_sync(
+                    "series",
+                    settings.series_sync_interval_seconds,
+                    run_series_sync,
+                    stop_event,
+                )
+            )
+        )
         try:
             yield
         finally:
@@ -784,7 +787,7 @@ def create_app(
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        except (httpx.HTTPError, RuntimeError, ValueError) as error:
+        except (httpx.HTTPError, psycopg.Error, RuntimeError) as error:
             logger.exception("emby_policy_update_failed user_id=%s", user_id)
             raise HTTPException(status_code=502, detail="Emby 用户策略更新失败") from error
         return {"id": user.get("Id", user_id), "policy": user.get("Policy", {})}
@@ -810,7 +813,7 @@ async def _remote_operation(operation) -> dict[str, object]:
         return await operation
     except EmbyItemNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    except (httpx.HTTPError, RuntimeError, ValueError) as error:
+    except (httpx.HTTPError, psycopg.Error, RuntimeError, ValueError) as error:
         logger.exception("emby_remote_operation_failed")
         raise HTTPException(status_code=502, detail="Emby API 请求失败") from error
 
@@ -835,7 +838,7 @@ async def _periodic_sync(
             logger.info("emby_periodic_sync_complete target=%s result=%s", name, result)
         except asyncio.CancelledError:
             raise
-        except (httpx.HTTPError, RuntimeError, ValueError):
+        except Exception:
             logger.exception("emby_periodic_sync_failed target=%s", name)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)

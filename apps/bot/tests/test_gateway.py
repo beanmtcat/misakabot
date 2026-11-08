@@ -132,9 +132,10 @@ class GroupChallengeDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("题目&lt;b&gt;？", text)
         self.assertNotIn("t.me", text)
 
-    async def test_challenge_displays_username_and_numeric_id_when_enabled(self) -> None:
+    async def test_challenge_displays_nickname_even_when_username_exists(self) -> None:
         bot = Mock()
         bot.send_message = AsyncMock(return_value=Mock(message_id=12))
+        bot.get_chat_member = AsyncMock()
         gateway = AiogramGateway(bot, Mock(), show_secondary_verification_username=True)
 
         await gateway.send_group_vps_challenge(
@@ -144,13 +145,32 @@ class GroupChallengeDisplayTests(unittest.IsolatedAsyncioTestCase):
             "题目？",
             (("答案", "vps_verify:token:0"),),
             2,
+            display_name="狸花猫",
         )
 
         text = bot.send_message.await_args.args[1]
-        self.assertIn("<code>@member_name</code>（ID：42）", text)
+        self.assertIn("<code>狸花猫</code>（ID：42）", text)
+        self.assertNotIn("member_name", text)
+        bot.get_chat_member.assert_not_awaited()
         self.assertIn("入群二次验证", text)
         self.assertNotIn("黑话", text)
         self.assertNotIn("交易安全", text)
+
+    async def test_username_does_not_replace_missing_nickname_lookup_or_id_fallback(self) -> None:
+        bot = Mock(send_message=AsyncMock(return_value=Mock(message_id=12)))
+        bot.get_chat_member = AsyncMock(return_value=Mock(user=User(id=42, is_bot=False, first_name="群友昵称")))
+        gateway = AiogramGateway(bot, Mock())
+        await gateway.send_group_vps_challenge(
+            -100, 42, "member_name", "题目？", (("答案", "vps_verify:token:0"),), 2,
+        )
+        self.assertIn("<code>群友昵称</code>（ID：42）", bot.send_message.await_args.args[1])
+        self.assertNotIn("member_name", bot.send_message.await_args.args[1])
+        bot.get_chat_member.side_effect = RuntimeError("lookup unavailable")
+        await gateway.send_group_vps_challenge(
+            -100, 42, "member_name", "题目？", (("答案", "vps_verify:token:0"),), 2,
+        )
+        self.assertIn("新成员 <code>42</code>", bot.send_message.await_args.args[1])
+        self.assertNotIn("member_name", bot.send_message.await_args.args[1])
 
     async def test_challenge_can_hide_username(self) -> None:
         bot = Mock()
@@ -177,10 +197,12 @@ class GroupChallengeRotationTests(unittest.IsolatedAsyncioTestCase):
         gateway = AiogramGateway(bot, Mock())
         choices = (("答案", "vps_verify:token:0"),)
         await gateway.send_group_vps_challenge(
-            -100, 42, "member", "新题？", choices, 2, preparing=True,
+            -100, 42, "member_name", "新题？", choices, 2, preparing=True, display_name="群友昵称",
         )
         text = bot.send_message.await_args.args[1]
         self.assertIn("正在恢复入群验证", text)
+        self.assertIn("群友昵称", text)
+        self.assertNotIn("member_name", text)
         self.assertNotIn("截止时间", text)
         self.assertNotIn("新题？", text)
         callbacks = [
@@ -191,11 +213,31 @@ class GroupChallengeRotationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(callback.startswith("vps_") for callback in callbacks))
         deadline = "2026-10-24T01:07:25+00:00"
         await gateway.update_group_vps_challenge(
-            -100, 12, 42, "member", "新题？", choices, 2, 2, expires_at=deadline,
+            -100, 12, 42, "member_name", "新题？", choices, 2, 2, expires_at=deadline, display_name="群友昵称",
         )
         rendered = bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("群友昵称", rendered)
+        self.assertNotIn("member_name", rendered)
         self.assertIn("截止时间：10-24 09:07:25", rendered)
         self.assertNotIn("2 分钟内", rendered)
+
+    async def test_recovery_placeholder_and_final_edit_lookup_missing_nickname_only_once(self) -> None:
+        bot = Mock(
+            send_message=AsyncMock(return_value=Mock(message_id=12)),
+            edit_message_text=AsyncMock(),
+            get_chat_member=AsyncMock(return_value=Mock(user=User(id=42, is_bot=False, first_name="群友昵称"))),
+        )
+        gateway = AiogramGateway(bot, Mock())
+        choices = (("答案", "vps_verify:token:0"),)
+        await gateway.send_group_vps_challenge(
+            -100, 42, "member_name", "新题？", choices, 2, preparing=True,
+        )
+        await gateway.update_group_vps_challenge(
+            -100, 12, 42, "member_name", "新题？", choices, 2, 2,
+            expires_at="2026-10-24T01:07:25+00:00",
+        )
+        bot.get_chat_member.assert_awaited_once_with(-100, 42, request_timeout=3)
+        self.assertIn("<code>群友昵称</code>（ID：42）", bot.edit_message_text.await_args.kwargs["text"])
 
     async def test_recovered_send_displays_original_absolute_deadline(self) -> None:
         bot = Mock()

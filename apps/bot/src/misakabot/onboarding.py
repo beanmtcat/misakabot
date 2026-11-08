@@ -484,7 +484,7 @@ class OnboardingService:
             raise RuntimeError("answered challenge recovery is missing its paused answer budget")
         choices = self._group_choices(options, token)
         await self.gateway.restrict_member(chat_id, user_id, minutes=60 * 24 * 365)
-        if display_name is None and not username:
+        if display_name is None:
             # Join requests already recorded the applicant's name; avoid an extra API call.
             display_name = self.repository.latest_join_request_display_name(chat_id, user_id)
         message_id = await self.gateway.send_group_vps_challenge(
@@ -737,7 +737,7 @@ class OnboardingService:
                 self.GROUP_CHALLENGE_WELCOME_TEXT,
             )
             return JoinVerificationOutcome(
-                True, OnboardingState.PENDING_FIRST_MESSAGE, "验证通过，已解除禁言。首次发言仍会经 Kimi 审核。"
+                True, OnboardingState.PENDING_FIRST_MESSAGE, "验证通过，已解除禁言。首次发言仍会经 AI 审核。"
             )
         if result.terminal:
             try:
