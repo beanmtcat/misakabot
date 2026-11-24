@@ -227,9 +227,12 @@ CHAT_LLM_PROVIDER=                # 留空沿用 LLM_MODE；可选 gemini / gemi
 CHAT_LLM_MODEL=                   # 留空沿用对应提供方模型
 CHAT_REASONING_EFFORT=            # 留空沿用对应提供方思考强度
 CHAT_OUTPUT_MODE=auto             # auto / native / tool / prompted
-CHAT_TOTAL_BUDGET_SECONDS=35
-CHAT_REQUEST_LIMIT=4
-CHAT_TOOL_CALLS_LIMIT=6
+CHAT_TOTAL_BUDGET_SECONDS=        # 默认无累计总时限（历史覆盖值如 45 请移除或留空/none）
+CHAT_REQUEST_LIMIT=               # 默认无模型请求次数硬上限（使用 Pydantic AI request_limit=None）
+CHAT_TOOL_CALLS_LIMIT=            # 默认无工具调用次数硬上限（使用 Pydantic AI tool_calls_limit=None）
+WEB_SEARCH_ENABLED=false          # 设为 true 且使用原生 gemini 提供方时，通过独立 Grounding 子 Agent 按需调用 Google 搜索
+WEB_SEARCH_TIMEOUT_SECONDS=60     # 单次联网搜索卡死兜底超时（秒，默认 60；设为 none/0 可关闭）
+WEBHOOK_INLINE_TIMEOUT_SECONDS=45 # Webhook 最长同步等待秒数；超长多轮回复在 45s 时先返回 200 并转后台完成，避免 Telegram 60s 重试重复回复
 GROUP_CONTEXT_ENABLED=true
 GROUP_MESSAGE_RETENTION_HOURS=24
 GROUP_CONTEXT_PRIORITY_MINUTES=30

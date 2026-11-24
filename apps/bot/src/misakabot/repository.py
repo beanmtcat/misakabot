@@ -336,10 +336,27 @@ class AuditRepository:
                     update_id INTEGER PRIMARY KEY,
                     status TEXT NOT NULL,
                     leased_at TEXT NOT NULL,
-                    processed_at TEXT
+                    processed_at TEXT,
+                    payload_json TEXT,
+                    attempt_count INTEGER NOT NULL DEFAULT 1,
+                    next_retry_at TEXT,
+                    last_error TEXT
                 )
                 """
             )
+            webhook_cols = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(webhook_updates)").fetchall()
+            }
+            if "payload_json" not in webhook_cols:
+                _ = connection.execute("ALTER TABLE webhook_updates ADD COLUMN payload_json TEXT")
+            if "attempt_count" not in webhook_cols:
+                _ = connection.execute(
+                    "ALTER TABLE webhook_updates ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1"
+                )
+            if "next_retry_at" not in webhook_cols:
+                _ = connection.execute("ALTER TABLE webhook_updates ADD COLUMN next_retry_at TEXT")
+            if "last_error" not in webhook_cols:
+                _ = connection.execute("ALTER TABLE webhook_updates ADD COLUMN last_error TEXT")
             _ = connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scheduled_message_deletions (
@@ -3088,52 +3105,197 @@ class AuditRepository:
             connection.commit()
 
     def claim_webhook_update(self, update_id: int, now: str, stale_before: str) -> str:
-        """Claim one Telegram update; a stale lease may be safely retried."""
+        """Claim one Telegram update; stale leases and retry_pending detached updates may be claimed."""
         with closing(self._connect()) as connection:
-            _ = connection.execute("BEGIN IMMEDIATE")
+            inserted = connection.execute(
+                """
+                INSERT INTO webhook_updates(update_id, status, leased_at, attempt_count)
+                VALUES (%s, 'processing', %s, 1)
+                ON CONFLICT(update_id) DO NOTHING
+                """,
+                (update_id, now),
+            ).rowcount
+            if inserted == 1:
+                connection.commit()
+                return "claimed"
+            reclaimed = connection.execute(
+                """
+                UPDATE webhook_updates
+                SET status='processing', leased_at=%s, processed_at=NULL,
+                    next_retry_at=NULL, attempt_count=attempt_count + 1
+                WHERE update_id=%s
+                  AND (
+                      status='retry_pending'
+                      OR (status IN ('processing', 'detached_processing') AND leased_at <= %s)
+                  )
+                """,
+                (now, update_id, stale_before),
+            ).rowcount
+            if reclaimed == 1:
+                connection.commit()
+                return "claimed"
             row = connection.execute(
-                "SELECT status, leased_at FROM webhook_updates WHERE update_id=%s", (update_id,)
+                "SELECT status FROM webhook_updates WHERE update_id=%s",
+                (update_id,),
             ).fetchone()
-            if row is None:
-                _ = connection.execute(
-                    "INSERT INTO webhook_updates(update_id, status, leased_at) VALUES (%s, 'processing', %s)",
-                    (update_id, now),
-                )
-                result = "claimed"
-            elif row[0] == "processed":
-                result = "processed"
-            elif str(row[1]) > stale_before:
-                result = "busy"
-            else:
-                _ = connection.execute(
-                    "UPDATE webhook_updates SET status='processing', leased_at=%s, processed_at=NULL WHERE update_id=%s",
-                    (now, update_id),
-                )
-                result = "claimed"
             connection.commit()
-            return result
+            if row is None:
+                return "busy"
+            status = str(row[0])
+            if status in {"processed", "failed_permanent"}:
+                return "processed"
+            if status == "detached_processing":
+                return "accepted"
+            return "busy"
 
-    def complete_webhook_update(self, update_id: int, now: str) -> None:
+    def mark_webhook_update_detached(
+        self, update_id: int, payload_json: str, now: str
+    ) -> bool:
+        """Durably persist an accepted long-running update before early 200 ACK to Telegram."""
+        return self.execute_write(
+            """
+            UPDATE webhook_updates
+            SET status='detached_processing', payload_json=%s, leased_at=%s, next_retry_at=NULL
+            WHERE update_id=%s AND status='processing'
+            """,
+            (payload_json, now, update_id),
+        ) == 1
+
+    def renew_webhook_update_lease(self, update_id: int, now: str) -> None:
         _ = self.execute_write(
-            "UPDATE webhook_updates SET status='processed', processed_at=%s WHERE update_id=%s",
+            """
+            UPDATE webhook_updates
+            SET leased_at=%s
+            WHERE update_id=%s AND status='detached_processing'
+            """,
             (now, update_id),
         )
 
-    def release_webhook_update(self, update_id: int) -> None:
-        _ = self.execute_write("DELETE FROM webhook_updates WHERE update_id=%s AND status='processing'", (update_id,))
+    def complete_webhook_update(self, update_id: int, now: str) -> None:
+        _ = self.execute_write(
+            """
+            UPDATE webhook_updates
+            SET status='processed', processed_at=%s, payload_json=NULL, next_retry_at=NULL
+            WHERE update_id=%s
+            """,
+            (now, update_id),
+        )
+
+    def mark_webhook_update_retry_pending(
+        self,
+        update_id: int,
+        *,
+        now: str,
+        next_retry_at: str,
+        error_name: str,
+        max_attempts: int = 5,
+        count_against_limit: bool = True,
+    ) -> str:
+        """Record a retryable failure or shutdown cancellation on a detached update without marking processed."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT status, attempt_count FROM webhook_updates WHERE update_id=%s",
+                (update_id,),
+            ).fetchone()
+            if row is None or str(row[0]) not in {"detached_processing", "processing"}:
+                connection.commit()
+                return str(row[0]) if row is not None else "missing"
+            attempts = database_integer(row[1])
+            if count_against_limit and attempts >= max_attempts:
+                _ = connection.execute(
+                    """
+                    UPDATE webhook_updates
+                    SET status='failed_permanent', processed_at=%s, payload_json=NULL,
+                        next_retry_at=NULL, last_error=%s
+                    WHERE update_id=%s AND status IN ('detached_processing', 'processing')
+                    """,
+                    (now, error_name[:120], update_id),
+                )
+                connection.commit()
+                return "failed_permanent"
+            _ = connection.execute(
+                """
+                UPDATE webhook_updates
+                SET status='retry_pending', next_retry_at=%s, last_error=%s,
+                    attempt_count=CASE
+                        WHEN %s = 0 AND attempt_count > 0 THEN attempt_count - 1
+                        ELSE attempt_count
+                    END
+                WHERE update_id=%s AND status IN ('detached_processing', 'processing')
+                """,
+                (next_retry_at, error_name[:120], 1 if count_against_limit else 0, update_id),
+            )
+            connection.commit()
+            return "retry_pending"
+
+    def claim_recoverable_webhook_updates(
+        self, now: str, stale_before: str, *, limit: int = 10
+    ) -> list[tuple[int, str]]:
+        """Atomically claim retry_pending or stale detached_processing updates for background recovery."""
+        candidates = self.query_all(
+            """
+            SELECT update_id
+            FROM webhook_updates
+            WHERE payload_json IS NOT NULL
+              AND (
+                  (status='retry_pending' AND (next_retry_at IS NULL OR next_retry_at <= %s))
+                  OR (status='detached_processing' AND leased_at <= %s)
+              )
+            ORDER BY leased_at ASC
+            LIMIT %s
+            """,
+            (now, stale_before, limit),
+        )
+        claimed: list[tuple[int, str]] = []
+        if not candidates:
+            return claimed
+        with closing(self._connect()) as connection:
+            for item in candidates:
+                uid = database_integer(item["update_id"])
+                row = connection.execute(
+                    """
+                    UPDATE webhook_updates
+                    SET status='detached_processing', leased_at=%s, next_retry_at=NULL,
+                        attempt_count=attempt_count + 1
+                    WHERE update_id=%s
+                      AND payload_json IS NOT NULL
+                      AND (
+                          (status='retry_pending' AND (next_retry_at IS NULL OR next_retry_at <= %s))
+                          OR (status='detached_processing' AND leased_at <= %s)
+                      )
+                    RETURNING update_id, payload_json
+                    """,
+                    (now, uid, now, stale_before),
+                ).fetchone()
+                if row is not None and isinstance(row[1], str):
+                    claimed.append((database_integer(row[0]), row[1]))
+            connection.commit()
+        return claimed
+
+    def release_webhook_update(self, update_id: int, *, now: str | None = None) -> None:
+        with closing(self._connect()) as connection:
+            deleted = connection.execute(
+                "DELETE FROM webhook_updates WHERE update_id=%s AND status='processing' AND payload_json IS NULL",
+                (update_id,),
+            ).rowcount
+            if deleted == 0:
+                _ = connection.execute(
+                    """
+                    UPDATE webhook_updates
+                    SET status='retry_pending', next_retry_at=%s
+                    WHERE update_id=%s AND status='processing' AND payload_json IS NOT NULL
+                    """,
+                    (now, update_id),
+                )
+            connection.commit()
 
     def prune_webhook_updates(self, processed_before: str, processing_before: str) -> int:
-        """Bound completed records and abandoned processing leases.
-
-        A processing lease older than the normal replay window cannot represent an
-        active handler anymore. Removing it prevents a crash without a Telegram
-        retry from leaving permanent rows behind.
-        """
+        """Bound completed records and abandoned synchronous processing leases."""
         with closing(self._connect()) as connection:
             cursor = connection.execute(
                 """
                 DELETE FROM webhook_updates
-                WHERE (status='processed' AND processed_at < %s)
+                WHERE (status IN ('processed', 'failed_permanent') AND processed_at < %s)
                    OR (status='processing' AND leased_at < %s)
                 """,
                 (processed_before, processing_before),
@@ -4375,7 +4537,11 @@ CREATE TABLE IF NOT EXISTS webhook_updates (
     update_id BIGINT PRIMARY KEY,
     status TEXT NOT NULL,
     leased_at TIMESTAMPTZ NOT NULL,
-    processed_at TIMESTAMPTZ
+    processed_at TIMESTAMPTZ,
+    payload_json TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 1,
+    next_retry_at TIMESTAMPTZ,
+    last_error TEXT
 );
 CREATE TABLE IF NOT EXISTS scheduled_message_deletions (
     chat_id BIGINT NOT NULL,
@@ -4566,6 +4732,10 @@ class PostgresAuditRepository(AuditRepository):
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_remaining_seconds INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_ban_until TIMESTAMPTZ",
                 "ALTER TABLE scheduled_message_deletions ADD COLUMN IF NOT EXISTS verification_user_id BIGINT",
+                "ALTER TABLE webhook_updates ADD COLUMN IF NOT EXISTS payload_json TEXT",
+                "ALTER TABLE webhook_updates ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE webhook_updates ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ",
+                "ALTER TABLE webhook_updates ADD COLUMN IF NOT EXISTS last_error TEXT",
             ):
                 _ = connection.execute(statement)
             connection.commit()

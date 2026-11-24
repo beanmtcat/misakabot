@@ -109,13 +109,14 @@ def _build_google_native_bundle(
     base_url: str,
     reasoning_effort: str,
     request_timeout: float,
+    http_timeout: float | None = None,
     output_mode: OutputMode,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> ModelBundle:
     if not (api_key and model_name):
         raise RuntimeError("GEMINI_API_KEY and GEMINI_MODEL/CHAT_LLM_MODEL are required for Gemini")
     http_client = httpx2.AsyncClient(
-        timeout=request_timeout,
+        timeout=http_timeout if http_timeout is not None else request_timeout,
         trust_env=True,
         transport=transport,
     )
@@ -196,7 +197,7 @@ def _build_openai_compatible_bundle(
 def build_chat_model_bundle(
     settings: Settings,
     *,
-    request_timeout: float = 15.0,
+    request_timeout: float = 60.0,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> ModelBundle:
     """Build the Pydantic AI model bundle for group chat replies."""
@@ -205,12 +206,19 @@ def build_chat_model_bundle(
     if provider == "gemini":
         model_name = settings.chat_llm_model or settings.gemini_model
         effort = settings.chat_reasoning_effort or settings.gemini_reasoning_effort
+        search_timeout = settings.web_search_timeout_seconds
+        http_timeout = (
+            max(request_timeout, search_timeout + 5.0)
+            if settings.web_search_enabled and search_timeout is not None
+            else request_timeout
+        )
         return _build_google_native_bundle(
             api_key=settings.gemini_api_key,
             model_name=model_name,
             base_url=settings.gemini_api_base_url,
             reasoning_effort=effort,
             request_timeout=request_timeout,
+            http_timeout=http_timeout,
             output_mode=output_mode,
             transport=transport,
         )

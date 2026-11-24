@@ -506,32 +506,20 @@ class PydanticAgentToolAndOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("uid=52", combined)
 
     async def test_budget_timeout_and_usage_limit_exhaustion_and_db_degradation(self) -> None:
-        # 1. UsageLimitExceeded when model loops tool calls beyond limit
-        def looping_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart("recall_group_memory", {"query": "loop"})])
+        # 1. Upstream provider error propagates honestly with structured logging (no hidden swallow)
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError("429 upstream quota exhausted")
 
-        client_limit = _make_client(
-            self.repo, FunctionModel(looping_model), request_limit=2, tool_calls_limit=1
-        )
-        with self.assertRaises(ValueError):
-            await client_limit.reply_structured(
-                ReplyRequest(chat_id=-100, user_id=42, message_id=70, user_message="循环", now=self.now)
-            )
+        client_err = _make_client(self.repo, FunctionModel(failing_model))
+        with self.assertLogs("misakabot.pydantic_chat", level="WARNING") as cm:
+            with self.assertRaises(RuntimeError):
+                await client_err.reply_structured(
+                    ReplyRequest(chat_id=-100, user_id=42, message_id=70, user_message="SECRET_PROMPT", now=self.now)
+                )
+        self.assertIn("error_type=RuntimeError", "\n".join(cm.output))
+        self.assertNotIn("SECRET_PROMPT", "\n".join(cm.output))
 
-        # 2. Total timeout enforcement
-        async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            await asyncio.sleep(0.5)
-            return ModelResponse(parts=[TextPart("too late")])
-
-        client_timeout = _make_client(
-            self.repo, FunctionModel(slow_model), total_budget_seconds=0.05
-        )
-        with self.assertRaises(TimeoutError):
-            await client_timeout.reply_structured(
-                ReplyRequest(chat_id=-100, user_id=42, message_id=71, user_message="超时", now=self.now)
-            )
-
-        # 3. DB degradation in ContextBuilder + tools still allows answering with current question + direct reply
+        # 2. DB degradation in ContextBuilder + tools still allows answering with current question + direct reply
         broken_repo = Mock(spec=AuditRepository)
         broken_repo.get_group_member.side_effect = RuntimeError("PG down")
         broken_repo.search_group_messages.side_effect = RuntimeError("PG down")
@@ -937,3 +925,742 @@ class MessageCaptureAndInvalidationRoutingTests(unittest.IsolatedAsyncioTestCase
         self.assertEqual(row_v4, {
             "raw_text": msg_d.text, "action": "needs_review", "review_status": "pending", "content_version": 4,
         })
+
+
+class GeminiWebSearchTests(unittest.IsolatedAsyncioTestCase):
+    """Offline tests for Option 1 (Gemini native Google Search Grounding via Pydantic AI)."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.repo = AuditRepository(Path(self.tmpdir.name) / "web_search.db")
+        self.repo.initialize()
+        self.now = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    async def test_web_search_disabled_by_default_and_on_non_gemini(self) -> None:
+        exposed_default: list[str] = []
+
+        def inspect_default(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            exposed_default.extend(t.name for t in info.function_tools)
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {"answer": "正常回复", "source_message_ids": [], "needs_clarification": False, "cited_doc_urls": []})
+            ])
+
+        client_off = _make_client(self.repo, FunctionModel(inspect_default), output_mode="tool")
+        self.assertFalse(client_off.web_search_enabled)
+        _ = await client_off.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=1, user_message="今天最新内核版本是什么", now=self.now)
+        )
+        self.assertNotIn("web_search", exposed_default)
+
+        # Even if web_search_enabled=True, non-gemini provider degrades cleanly to disabled
+        bundle_kimi = ModelBundle(
+            model=FunctionModel(inspect_default),
+            model_settings=None,
+            output_mode="tool",
+            provider_name="kimi_coding",
+            model_name="k3.1-pro",
+        )
+        client_kimi = PydanticGroupReplyClient(
+            bundle_kimi,
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+        )
+        self.assertFalse(client_kimi.web_search_enabled)
+
+    async def test_gemini_web_search_tool_verifies_citations_and_handles_timeout(self) -> None:
+        search_calls: list[str] = []
+
+        async def fake_runner(query: str) -> tuple[str, list[tuple[str, str]]]:
+            search_calls.append(query)
+            return (
+                "Linux 6.14 已发布，包含多项网络与调度器改进。",
+                [("Kernel.org Releases", "https://www.kernel.org/")],
+            )
+
+        def chat_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not search_calls:
+                self.assertIn("web_search", [t.name for t in info.function_tools])
+                return ModelResponse(parts=[
+                    ToolCallPart("web_search", {"query": "Linux 最新稳定内核版本"}, tool_call_id="ws-1")
+                ])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "目前最新稳定内核为 Linux 6.14，详见 https://www.kernel.org/",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": ["https://www.kernel.org/", "https://fake.invalid/hallucinated"],
+                })
+            ])
+
+        bundle = ModelBundle(
+            model=FunctionModel(chat_model),
+            model_settings=None,
+            output_mode="tool",
+            provider_name="gemini",
+            model_name="gemini-2.5-flash",
+        )
+        client = PydanticGroupReplyClient(
+            bundle,
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=fake_runner,
+        )
+        self.assertTrue(client.web_search_enabled)
+        res = await client.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=2, user_message="Linux 最新内核是什么", now=self.now)
+        )
+        self.assertEqual(search_calls, ["Linux 最新稳定内核版本"])
+        self.assertEqual(res.cited_doc_urls, ["https://www.kernel.org/"])
+
+        # Timeout in web_search degrades gracefully without crashing the main chat run
+        tool_returns: list[str] = []
+
+        async def timeout_runner(query: str) -> tuple[str, list[tuple[str, str]]]:
+            raise TimeoutError("search timed out")
+
+        def chat_model_timeout(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for m in messages:
+                for p in m.parts:
+                    if getattr(p, "tool_name", None) == "web_search":
+                        content = getattr(p, "content", None)
+                        if isinstance(content, str):
+                            tool_returns.append(content)
+            if not tool_returns:
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "超时测试"}, tool_call_id="ws-2")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "联网搜索暂时超时，建议稍后再试。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                })
+            ])
+
+        client_timeout = PydanticGroupReplyClient(
+            ModelBundle(
+                model=FunctionModel(chat_model_timeout),
+                model_settings=None,
+                output_mode="tool",
+                provider_name="gemini",
+                model_name="gemini-2.5-flash",
+            ),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=timeout_runner,
+        )
+        res_timeout = await client_timeout.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=3, user_message="帮我查一下", now=self.now)
+        )
+        self.assertIn("超时", res_timeout.answer)
+        self.assertTrue(any("联网搜索超时" in t for t in tool_returns))
+
+    async def test_gemini_native_search_runner_sends_google_search_tool_and_parses_grounding(self) -> None:
+        import json as _json
+        import httpx2
+        import pydantic_ai.models as pai_models
+        from misakabot.ai_models import build_chat_model_bundle
+        from misakabot.pydantic_chat import _build_gemini_web_search_runner
+
+        captured_payloads: list[dict[str, object]] = []
+
+        def mock_handler(request: httpx2.Request) -> httpx2.Response:
+            body = _json.loads(request.content.decode("utf-8"))
+            captured_payloads.append(body)
+            return httpx2.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Debian 13 代号 Trixie，已进入稳定发布阶段。"}],
+                            },
+                            "finishReason": "STOP",
+                            "groundingMetadata": {
+                                "webSearchQueries": ["Debian 13 Trixie release"],
+                                "groundingChunks": [
+                                    {"web": {"uri": "https://www.debian.org/releases/trixie/", "title": "Debian Trixie"}}
+                                ],
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 15, "totalTokenCount": 35},
+                },
+            )
+
+        settings = Settings(
+            telegram_bot_token="123:test",
+            admin_user_ids=frozenset({1}),
+            llm_mode="gemini",
+            gemini_api_key="fake-key",
+            gemini_model="gemini-2.5-flash",
+            chat_backend="pydantic_ai",
+            chat_llm_provider="gemini",
+            web_search_enabled=True,
+        )
+        bundle = build_chat_model_bundle(settings, transport=httpx2.MockTransport(mock_handler))
+        runner = _build_gemini_web_search_runner(bundle, per_call_timeout=5.0)
+        prev = pai_models.ALLOW_MODEL_REQUESTS
+        pai_models.ALLOW_MODEL_REQUESTS = True
+        try:
+            summary, sources = await runner("Debian 13 最新状态")
+        finally:
+            pai_models.ALLOW_MODEL_REQUESTS = prev
+            await bundle.aclose()
+
+        self.assertEqual(len(captured_payloads), 1)
+        tools_sent = captured_payloads[0].get("tools")
+        self.assertIsInstance(tools_sent, list)
+        # Must send native googleSearch tool with ZERO functionDeclarations (safe for Gemini 2.0/2.5/3.x)
+        self.assertTrue(any(isinstance(t, dict) and "googleSearch" in t for t in tools_sent))
+        self.assertFalse(any(isinstance(t, dict) and "functionDeclarations" in t for t in tools_sent))
+        self.assertIn("Trixie", summary)
+        self.assertEqual(sources, [("Debian Trixie", "https://www.debian.org/releases/trixie/")])
+
+    def test_settings_from_environment_parses_web_search_enabled(self) -> None:
+        import os
+        old_env = os.environ.copy()
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123:test"
+            os.environ["WEB_SEARCH_ENABLED"] = "true"
+            self.assertTrue(Settings.from_environment().web_search_enabled)
+            os.environ["WEB_SEARCH_ENABLED"] = "false"
+            self.assertFalse(Settings.from_environment().web_search_enabled)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    async def test_p2_unverified_urls_stripped_from_visible_answer_and_subagent_summary(self) -> None:
+        # Sub-agent summary itself contains a fabricated URL alongside the real grounding URL,
+        # and the main agent also puts a fabricated URL in final Telegram-visible answer.
+        seen_tool_return: list[str] = []
+
+        async def runner_with_mixed_summary(query: str) -> tuple[str, list[tuple[str, str]]]:
+            return (
+                "最新稳定版本见 https://www.kernel.org/ ，另见 https://subagent-fake.invalid/leak",
+                [("Kernel.org", "https://www.kernel.org/")],
+            )
+
+        def chat_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for m in messages:
+                for p in m.parts:
+                    if getattr(p, "tool_name", None) == "web_search":
+                        content = getattr(p, "content", None)
+                        if isinstance(content, str):
+                            seen_tool_return.append(content)
+            if not seen_tool_return:
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Linux kernel"}, tool_call_id="ws-p2")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "查询结果：https://www.kernel.org/；更多资料：https://fabricated.invalid/new-release",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": ["https://www.kernel.org/", "https://fabricated.invalid/new-release"],
+                })
+            ])
+
+        client = PydanticGroupReplyClient(
+            ModelBundle(
+                model=FunctionModel(chat_model),
+                model_settings=None,
+                output_mode="tool",
+                provider_name="gemini",
+                model_name="gemini-2.5-flash",
+            ),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=runner_with_mixed_summary,
+        )
+        res = await client.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=10, user_message="查一下 Linux 最新内核", now=self.now)
+        )
+        # Sub-agent fabricated URL must NOT even reach main agent
+        self.assertTrue(seen_tool_return)
+        self.assertNotIn("subagent-fake.invalid", seen_tool_return[0])
+        self.assertIn("https://www.kernel.org/", seen_tool_return[0])
+        # Final Telegram-visible answer must retain verified URL and strip fabricated URL
+        self.assertIn("https://www.kernel.org/", res.answer)
+        self.assertNotIn("fabricated.invalid", res.answer)
+        self.assertEqual(res.cited_doc_urls, ["https://www.kernel.org/"])
+
+        # Non-search normal technical reply preserves legitimate example URLs
+        def tech_example_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "本地反代可指向 http://127.0.0.1:8080/health",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                })
+            ])
+
+        tech_client = PydanticGroupReplyClient(
+            ModelBundle(
+                model=FunctionModel(tech_example_model),
+                model_settings=None,
+                output_mode="tool",
+                provider_name="gemini",
+                model_name="gemini-2.5-flash",
+            ),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=runner_with_mixed_summary,
+        )
+        tech_res = await tech_client.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=11, user_message="nginx 本地反代怎么写", now=self.now)
+        )
+        self.assertIn("http://127.0.0.1:8080/health", tech_res.answer)
+
+    async def test_p2_ungrounded_search_responses_rejected_and_not_fed_to_main_agent(self) -> None:
+        import httpx2
+        import pydantic_ai.models as pai_models
+        from misakabot.ai_models import build_chat_model_bundle
+        from misakabot.pydantic_chat import _build_gemini_web_search_runner
+
+        # Test 3 ungrounded variants:
+        # (a) missing groundingMetadata
+        # (b) webSearchQueries present but no groundingChunks
+        # (c) groundingChunks with only empty / invalid non-http URLs
+        ungrounded_payloads: list[dict[str, object]] = [
+            {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "经联网核实，Linux 最新内核为99.0，来源 https://fabricated.invalid/kernel-99"}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 10, "totalTokenCount": 20},
+            },
+            {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Linux 99.0 刚发布"}]},
+                    "finishReason": "STOP",
+                    "groundingMetadata": {"webSearchQueries": ["Linux latest kernel"], "groundingChunks": []},
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 10, "totalTokenCount": 20},
+            },
+            {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Linux 99.0 刚发布"}]},
+                    "finishReason": "STOP",
+                    "groundingMetadata": {
+                        "webSearchQueries": ["Linux latest kernel"],
+                        "groundingChunks": [
+                            {"web": {"uri": "", "title": "Empty"}},
+                            {"web": {"uri": "javascript:alert(1)", "title": "BadScheme"}},
+                            {"web": {"uri": "https://", "title": "NoHost"}},
+                        ],
+                    },
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 10, "totalTokenCount": 20},
+            },
+        ]
+
+        for idx, payload in enumerate(ungrounded_payloads):
+            def _make_handler(resp_body: dict[str, object]):
+                def _handler(request: httpx2.Request) -> httpx2.Response:
+                    return httpx2.Response(200, json=resp_body)
+                return _handler
+
+            settings = Settings(
+                telegram_bot_token="123:test",
+                admin_user_ids=frozenset({1}),
+                llm_mode="gemini",
+                gemini_api_key="fake-key",
+                gemini_model="gemini-2.5-flash",
+                chat_backend="pydantic_ai",
+                chat_llm_provider="gemini",
+                web_search_enabled=True,
+            )
+            bundle = build_chat_model_bundle(settings, transport=httpx2.MockTransport(_make_handler(payload)))
+            runner = _build_gemini_web_search_runner(bundle, per_call_timeout=5.0)
+            prev = pai_models.ALLOW_MODEL_REQUESTS
+            pai_models.ALLOW_MODEL_REQUESTS = True
+            try:
+                summary, sources = await runner("Linux 最新内核")
+            finally:
+                pai_models.ALLOW_MODEL_REQUESTS = prev
+                await bundle.aclose()
+            self.assertEqual(sources, [], f"case {idx} should have no verified sources")
+            self.assertEqual(summary, "", f"case {idx} must NOT return ungrounded summary text")
+
+        # Also verify web_search tool itself refuses to pass ungrounded summary to main agent
+        tool_returns: list[str] = []
+
+        async def ungrounded_runner(query: str) -> tuple[str, list[tuple[str, str]]]:
+            return ("未经核实的幻觉文本 Linux 99.0 https://fabricated.invalid/x", [])
+
+        def main_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for m in messages:
+                for p in m.parts:
+                    if getattr(p, "tool_name", None) == "web_search":
+                        content = getattr(p, "content", None)
+                        if isinstance(content, str):
+                            tool_returns.append(content)
+            if not tool_returns:
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Linux 最新内核"}, tool_call_id="ws-ug")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "暂未获取到可核验的最新联网来源。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                })
+            ])
+
+        client_ug = PydanticGroupReplyClient(
+            ModelBundle(
+                model=FunctionModel(main_model),
+                model_settings=None,
+                output_mode="tool",
+                provider_name="gemini",
+                model_name="gemini-2.5-flash",
+            ),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=ungrounded_runner,
+        )
+        _ = await client_ug.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=12, user_message="Linux 最新内核", now=self.now)
+        )
+        self.assertEqual(len(tool_returns), 1)
+        self.assertNotIn("Linux 99.0", tool_returns[0])
+        self.assertNotIn("fabricated.invalid", tool_returns[0])
+        self.assertIn("未获取到可核验", tool_returns[0])
+
+    async def test_p2_web_search_per_call_timeout_and_unlimited_config(self) -> None:
+        import os
+        from misakabot.ai_models import build_chat_model_bundle
+
+        # 1. Default config disables artificial chat request/tool/total-budget limits and keeps generous 60s socket timeout
+        old_env = os.environ.copy()
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123:test"
+            for key in (
+                "CHAT_TOTAL_BUDGET_SECONDS",
+                "CHAT_REQUEST_LIMIT",
+                "CHAT_TOOL_CALLS_LIMIT",
+                "WEB_SEARCH_TIMEOUT_SECONDS",
+            ):
+                os.environ.pop(key, None)
+            default_settings = Settings.from_environment()
+            self.assertIsNone(default_settings.chat_total_budget_seconds)
+            self.assertIsNone(default_settings.chat_request_limit)
+            self.assertIsNone(default_settings.chat_tool_calls_limit)
+            self.assertEqual(default_settings.web_search_timeout_seconds, 60.0)
+            self.assertEqual(default_settings.webhook_inline_timeout_seconds, 45.0)
+
+            # Explicit none / 0 values disable limits & search timeout cleanly
+            os.environ["CHAT_TOTAL_BUDGET_SECONDS"] = "none"
+            os.environ["CHAT_REQUEST_LIMIT"] = "0"
+            os.environ["CHAT_TOOL_CALLS_LIMIT"] = "none"
+            os.environ["WEB_SEARCH_TIMEOUT_SECONDS"] = "none"
+            disabled_settings = Settings.from_environment()
+            self.assertIsNone(disabled_settings.chat_total_budget_seconds)
+            self.assertIsNone(disabled_settings.chat_request_limit)
+            self.assertIsNone(disabled_settings.chat_tool_calls_limit)
+            self.assertIsNone(disabled_settings.web_search_timeout_seconds)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        # 2. HTTP client timeout is at least 60s (and >= web_search_timeout_seconds + 5s) so normal searches never truncate
+        settings = Settings(
+            telegram_bot_token="123:test",
+            admin_user_ids=frozenset({1}),
+            llm_mode="gemini",
+            gemini_api_key="fake-key",
+            gemini_model="gemini-flash-latest",
+            chat_backend="pydantic_ai",
+            chat_llm_provider="gemini",
+            web_search_enabled=True,
+            web_search_timeout_seconds=60.0,
+        )
+        bundle = build_chat_model_bundle(settings)
+        try:
+            assert bundle._http_client is not None
+            self.assertGreaterEqual(bundle._http_client.timeout.read or 0.0, 65.0)
+        finally:
+            await bundle.aclose()
+
+        # 3. Single hung search call still respects configurable per-call web_search_timeout_seconds
+        async def hung_search(query: str) -> tuple[str, list[tuple[str, str]]]:
+            await asyncio.sleep(0.5)
+            return ("too slow", [("x", "https://example.com/")])
+
+        called = [False]
+
+        def model_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not called[0]:
+                called[0] = True
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Debian stable"}, tool_call_id="h1")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "依据旧知识猜 Debian 12 bookworm。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                })
+            ])
+
+        client_hung = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(model_once), model_settings=None, output_mode="tool", provider_name="gemini", model_name="gemini-flash-latest"),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_timeout_seconds=0.05,
+            web_search_runner=hung_search,
+        )
+        res_hung = await client_hung.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=20, user_message="Debian 当前 stable 版本是什么", now=self.now)
+        )
+        self.assertNotIn("Debian 12", res_hung.answer)
+        self.assertNotIn("bookworm", res_hung.answer)
+        self.assertIn("超时", res_hung.answer)
+        self.assertEqual(res_hung.cited_doc_urls, [])
+
+        # 4. Disabling web_search_timeout_seconds=None lets a slow search complete without artificial timeout
+        called2 = [False]
+
+        async def slow_ok_search(query: str) -> tuple[str, list[tuple[str, str]]]:
+            await asyncio.sleep(0.06)
+            return ("Debian 13 Trixie 为当前 stable。", [("Debian", "https://www.debian.org/releases/")])
+
+        def model_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not called2[0]:
+                called2[0] = True
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Debian stable"}, tool_call_id="h2")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "Debian 13 Trixie，来源 https://www.debian.org/releases/",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": ["https://www.debian.org/releases/"],
+                })
+            ])
+
+        client_no_timeout = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(model_ok), model_settings=None, output_mode="tool", provider_name="gemini", model_name="gemini-flash-latest"),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_timeout_seconds=None,
+            web_search_runner=slow_ok_search,
+        )
+        res_ok = await client_no_timeout.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=21, user_message="Debian 当前 stable", now=self.now)
+        )
+        self.assertIn("Trixie", res_ok.answer)
+        self.assertEqual(res_ok.cited_doc_urls, ["https://www.debian.org/releases/"])
+
+    async def test_p2_all_failed_web_searches_deterministically_degrade_visible_answer(self) -> None:
+        # Covers timeout, exception, and ungrounded (empty sources) — model tries to claim outdated Debian 12
+        # as "current", and server MUST deterministically degrade final Telegram-visible answer!
+        async def _run_failure_case(runner) -> ReplyResult:
+            called = [False]
+
+            def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                if not called[0]:
+                    called[0] = True
+                    return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Debian 当前 stable 版本"}, tool_call_id="f1")])
+                return ModelResponse(parts=[
+                    ToolCallPart("deliver_reply", {
+                        "answer": "网络搜索请求超时，依据已知资料，Debian 当前 stable 版本为 Debian 12（代号 bookworm）。",
+                        "source_message_ids": [],
+                        "needs_clarification": False,
+                        "cited_doc_urls": [],
+                    })
+                ])
+
+            client = PydanticGroupReplyClient(
+                ModelBundle(model=FunctionModel(model_fn), model_settings=None, output_mode="tool", provider_name="gemini", model_name="gemini-flash-latest"),
+                self.repo,
+                ContextBuilder(self.repo),
+                web_search_enabled=True,
+                web_search_runner=runner,
+            )
+            return await client.reply_structured(
+                ReplyRequest(chat_id=-100, user_id=42, message_id=30, user_message="联网搜索 Debian 当前 stable 版本", now=self.now)
+            )
+
+        async def _timeout(q: str):
+            raise TimeoutError("timeout")
+
+        async def _error(q: str):
+            raise RuntimeError("upstream 503")
+
+        async def _ungrounded(q: str):
+            return ("", [])
+
+        for label, runner in (("timeout", _timeout), ("error", _error), ("ungrounded", _ungrounded)):
+            res = await _run_failure_case(runner)
+            self.assertNotIn("Debian 12", res.answer, f"{label} leaked stale version")
+            self.assertNotIn("bookworm", res.answer, f"{label} leaked stale codename")
+            self.assertIn("无法确认", res.answer, f"{label} missing clear unverified notice")
+            self.assertEqual(res.cited_doc_urls, [])
+
+        # Multi-search where first fails (timeout) and second succeeds -> valid answer preserved!
+        attempt = [0]
+
+        async def _flaky_then_ok(q: str) -> tuple[str, list[tuple[str, str]]]:
+            attempt[0] += 1
+            if attempt[0] == 1:
+                raise TimeoutError("first try timeout")
+            return ("Debian 13 Trixie 为当前 stable。", [("Debian", "https://www.debian.org/releases/")])
+
+        def _retry_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if attempt[0] == 0:
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Debian stable 1"}, tool_call_id="m1")])
+            if attempt[0] == 1:
+                return ModelResponse(parts=[ToolCallPart("web_search", {"query": "Debian stable 2"}, tool_call_id="m2")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "经核实当前 stable 为 Debian 13（Trixie），见 https://www.debian.org/releases/",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": ["https://www.debian.org/releases/"],
+                })
+            ])
+
+        client_multi = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(_retry_model), model_settings=None, output_mode="tool", provider_name="gemini", model_name="gemini-flash-latest"),
+            self.repo,
+            ContextBuilder(self.repo),
+            web_search_enabled=True,
+            web_search_runner=_flaky_then_ok,
+        )
+        res_multi = await client_multi.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=31, user_message="Debian 当前 stable 版本", now=self.now)
+        )
+        self.assertIn("Debian 13", res_multi.answer)
+        self.assertEqual(res_multi.cited_doc_urls, ["https://www.debian.org/releases/"])
+
+
+class UnlimitedChatAndSearchTests(unittest.IsolatedAsyncioTestCase):
+    """Offline tests proving artificial chat request/tool/budget limits are truly removed (>6 and >50 turns)."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.repo = AuditRepository(Path(self.tmpdir.name) / "unlimited.db")
+        self.repo.initialize()
+        self.now = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    async def test_1_four_tools_plus_final_turn_completes_even_with_legacy_budget_kwargs(self) -> None:
+        # Mirrors /tmp/misakabot-request-limit-review.py: even when legacy request_limit=4,
+        # tool_calls_limit=6, total_budget_seconds=45 are passed, chat completes turn 5 cleanly.
+        operations = [
+            ("search_group_messages", {"query": "Debian"}),
+            ("recall_group_memory", {"query": "Debian"}),
+            ("web_search", {"query": "Debian 官方当前 stable"}),
+            ("get_member_profile", {"member_ref": "@alice"}),
+        ]
+        calls: list[int] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            n = len(calls)
+            calls.append(n + 1)
+            if n < len(operations):
+                name, args = operations[n]
+                return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f"r{n}")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "已基于搜索结果完成回答。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": ["https://www.debian.org/releases/"],
+                }, tool_call_id="final")
+            ])
+
+        async def search(query: str) -> tuple[str, list[tuple[str, str]]]:
+            return "Debian 官方发行信息。", [("Debian Releases", "https://www.debian.org/releases/")]
+
+        client = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(model), model_settings=None, output_mode="tool", provider_name="gemini", model_name="offline"),
+            self.repo,
+            ContextBuilder(self.repo),
+            request_limit=4,
+            tool_calls_limit=6,
+            total_budget_seconds=45.0,
+            web_search_enabled=True,
+            web_search_runner=search,
+        )
+        res = await client.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=201, user_message="查一下 Debian 最新 stable", now=self.now)
+        )
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(res.answer, "已基于搜索结果完成回答。")
+        self.assertEqual(res.cited_doc_urls, ["https://www.debian.org/releases/"])
+
+    async def test_2_exceeds_old_6_tool_limit_and_pydantic_default_50_request_limit(self) -> None:
+        # Executes 55 sequential tool calls + final answer on request #56 — proves
+        # UsageLimits(request_limit=None, tool_calls_limit=None) is truly active (no hidden 50 cap!).
+        total_tool_turns = 55
+        calls = 0
+
+        def deep_research_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            turn = calls
+            calls += 1
+            if turn < total_tool_turns:
+                tool_name = "search_group_messages" if turn % 2 == 0 else "recall_group_memory"
+                return ModelResponse(parts=[ToolCallPart(tool_name, {"query": f"step{turn}"}, tool_call_id=f"d{turn}")])
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "经过 55 轮检索后完成最终汇总。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                }, tool_call_id="final-56")
+            ])
+
+        client = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(deep_research_model), model_settings=None, output_mode="tool", provider_name="gemini", model_name="offline"),
+            self.repo,
+            ContextBuilder(self.repo),
+        )
+        with self.assertLogs("misakabot.pydantic_chat", level="INFO") as cm:
+            res = await client.reply_structured(
+                ReplyRequest(chat_id=-100, user_id=42, message_id=202, user_message="深度多轮检索", now=self.now)
+            )
+        self.assertEqual(calls, 56)
+        self.assertIn("55 轮检索", res.answer)
+        log_blob = "\n".join(cm.output)
+        self.assertIn("requests=56", log_blob)
+        self.assertIn("tool_calls=55", log_blob)
+        self.assertIn("tools=search_group_messages,recall_group_memory", log_blob)
+
+    async def test_3_single_turn_normal_question_uses_only_one_request(self) -> None:
+        calls = 0
+
+        def simple_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            return ModelResponse(parts=[
+                ToolCallPart("deliver_reply", {
+                    "answer": "用 docker logs -f 容器名 查看实时日志。",
+                    "source_message_ids": [],
+                    "needs_clarification": False,
+                    "cited_doc_urls": [],
+                }, tool_call_id="one")
+            ])
+
+        client = PydanticGroupReplyClient(
+            ModelBundle(model=FunctionModel(simple_model), model_settings=None, output_mode="tool", provider_name="gemini", model_name="offline"),
+            self.repo,
+            ContextBuilder(self.repo),
+        )
+        res = await client.reply_structured(
+            ReplyRequest(chat_id=-100, user_id=42, message_id=203, user_message="Docker 怎么查日志", now=self.now)
+        )
+        self.assertEqual(calls, 1)
+        self.assertIn("docker logs", res.answer)

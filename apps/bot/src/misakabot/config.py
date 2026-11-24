@@ -16,6 +16,24 @@ def _csv_ints(value: str) -> frozenset[int]:
     return frozenset(int(item.strip()) for item in value.split(",") if item.strip())
 
 
+def _optional_positive_int(raw: str | None) -> int | None:
+    cleaned = (raw or "").strip().lower()
+    if cleaned in {"", "none", "null", "off", "false", "0", "unlimited"}:
+        return None
+    return int(cleaned)
+
+
+def _optional_positive_float(raw: str | None, *, default: float | None = None) -> float | None:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned == "":
+        return default
+    if cleaned in {"none", "null", "off", "false", "0", "unlimited"}:
+        return None
+    return float(cleaned)
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_bot_token: str
@@ -52,9 +70,12 @@ class Settings:
     chat_llm_model: str = ""
     chat_reasoning_effort: str = ""
     chat_output_mode: str = "auto"
-    chat_total_budget_seconds: float = 35.0
-    chat_request_limit: int = 4
-    chat_tool_calls_limit: int = 6
+    chat_total_budget_seconds: float | None = None
+    chat_request_limit: int | None = None
+    chat_tool_calls_limit: int | None = None
+    web_search_enabled: bool = False
+    web_search_timeout_seconds: float | None = 60.0
+    webhook_inline_timeout_seconds: float = 45.0
     group_context_enabled: bool = True
     group_message_retention_hours: int = 24
     group_context_priority_minutes: int = 30
@@ -98,10 +119,16 @@ class Settings:
         ):
             allowed_efforts = ", ".join(sorted(GEMINI_REASONING_EFFORTS | KIMI_REASONING_EFFORTS))
             raise ValueError(f"CHAT_REASONING_EFFORT must be empty or one of: {allowed_efforts}")
-        if self.chat_total_budget_seconds <= 0:
-            raise ValueError("CHAT_TOTAL_BUDGET_SECONDS must be positive")
-        if self.chat_request_limit < 1 or self.chat_tool_calls_limit < 0:
-            raise ValueError("CHAT_REQUEST_LIMIT must be >= 1 and CHAT_TOOL_CALLS_LIMIT >= 0")
+        if self.chat_total_budget_seconds is not None and self.chat_total_budget_seconds <= 0:
+            raise ValueError("CHAT_TOTAL_BUDGET_SECONDS must be positive or empty/none")
+        if self.web_search_timeout_seconds is not None and self.web_search_timeout_seconds <= 0:
+            raise ValueError("WEB_SEARCH_TIMEOUT_SECONDS must be positive or empty/none")
+        if self.webhook_inline_timeout_seconds <= 0:
+            raise ValueError("WEBHOOK_INLINE_TIMEOUT_SECONDS must be positive")
+        if self.chat_request_limit is not None and self.chat_request_limit < 1:
+            raise ValueError("CHAT_REQUEST_LIMIT must be >= 1 or empty/none")
+        if self.chat_tool_calls_limit is not None and self.chat_tool_calls_limit < 0:
+            raise ValueError("CHAT_TOOL_CALLS_LIMIT must be >= 0 or empty/none")
         if self.group_message_retention_hours < 1 or self.group_context_priority_minutes < 1:
             raise ValueError("Group context retention/priority windows must be >= 1")
         if self.group_context_max_messages < 1 or self.group_context_max_chars < 500:
@@ -162,9 +189,16 @@ class Settings:
             chat_llm_model=os.environ.get("CHAT_LLM_MODEL", "").strip(),
             chat_reasoning_effort=os.environ.get("CHAT_REASONING_EFFORT", "").strip().lower(),
             chat_output_mode=os.environ.get("CHAT_OUTPUT_MODE", "auto").strip().lower() or "auto",
-            chat_total_budget_seconds=float(os.environ.get("CHAT_TOTAL_BUDGET_SECONDS", "35.0")),
-            chat_request_limit=int(os.environ.get("CHAT_REQUEST_LIMIT", "4")),
-            chat_tool_calls_limit=int(os.environ.get("CHAT_TOOL_CALLS_LIMIT", "6")),
+            chat_total_budget_seconds=_optional_positive_float(
+                os.environ.get("CHAT_TOTAL_BUDGET_SECONDS"), default=None
+            ),
+            chat_request_limit=_optional_positive_int(os.environ.get("CHAT_REQUEST_LIMIT")),
+            chat_tool_calls_limit=_optional_positive_int(os.environ.get("CHAT_TOOL_CALLS_LIMIT")),
+            web_search_enabled=os.environ.get("WEB_SEARCH_ENABLED", "false").lower() in {"1", "true", "yes", "on"},
+            web_search_timeout_seconds=_optional_positive_float(
+                os.environ.get("WEB_SEARCH_TIMEOUT_SECONDS"), default=60.0
+            ),
+            webhook_inline_timeout_seconds=float(os.environ.get("WEBHOOK_INLINE_TIMEOUT_SECONDS", "45.0")),
             group_context_enabled=os.environ.get("GROUP_CONTEXT_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
             group_message_retention_hours=int(os.environ.get("GROUP_MESSAGE_RETENTION_HOURS", "24")),
             group_context_priority_minutes=int(os.environ.get("GROUP_CONTEXT_PRIORITY_MINUTES", "30")),

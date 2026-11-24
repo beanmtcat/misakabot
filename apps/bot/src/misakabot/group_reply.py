@@ -123,7 +123,7 @@ class GroupReplyService:
                     is_authorized_admin,
                     bot_user_id=bot_user_id,
                     bot_username=bot_username,
-                    total_budget_seconds=min(client.total_budget_seconds, 15.0),
+                    total_budget_seconds=15.0,
                 )
             else:
                 self.memory_command_service = None

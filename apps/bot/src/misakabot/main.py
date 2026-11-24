@@ -131,6 +131,8 @@ def build_group_reply_client(
             timezone_name=settings.group_timezone,
             max_chain_depth=settings.group_reply_chain_max_depth,
             group_context_enabled=settings.group_context_enabled,
+            web_search_enabled=settings.web_search_enabled,
+            web_search_timeout_seconds=settings.web_search_timeout_seconds,
         )
     if settings.llm_mode == "gemini":
         if not (settings.gemini_api_base_url and settings.gemini_api_key and settings.gemini_model):
