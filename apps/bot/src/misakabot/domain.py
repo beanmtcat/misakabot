@@ -112,3 +112,131 @@ class ModerationOutcome:
     verdict: ModerationVerdict | None
     signals: SuspicionSignals
     event_id: int | None = None
+    content_version: int | None = None
+
+
+@dataclass(frozen=True)
+class GroupMessageRecord:
+    chat_id: int
+    message_id: int
+    user_id: int
+    display_name: str
+    username: str | None
+    is_bot: bool
+    text: str
+    reply_to_message_id: int | None
+    sent_at: str
+    edited_at: str | None = None
+    status: str = "active"
+
+
+@dataclass(frozen=True)
+class GroupMemberRecord:
+    chat_id: int
+    user_id: int
+    display_name: str
+    username: str | None
+    display_name_history: tuple[str, ...]
+    public_profile: dict[str, str]
+    first_seen_at: str
+    last_seen_at: str
+
+
+@dataclass(frozen=True)
+class LongTermMemoryRecord:
+    id: int
+    chat_id: int
+    user_id: int | None
+    scope: str
+    memory_key: str
+    content: str
+    source_message_id: int | None
+    source_author_id: int | None
+    source_excerpt: str
+    confirmation_type: str
+    status: str
+    created_at: str
+    updated_at: str
+    expires_at: str | None = None
+    version: int = 1
+
+
+@dataclass(frozen=True)
+class UserMemoryOptInRecord:
+    chat_id: int
+    user_id: int
+    auto_extract_enabled: bool
+    revoked_at: str | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ExtractionCursorRecord:
+    chat_id: int
+    last_sent_at: str
+    last_message_id: int
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class GroupMemberAliasRecord:
+    id: int
+    chat_id: int
+    subject_user_id: int
+    alias: str
+    normalized_alias: str
+    origin: str  # "self" | "admin"
+    created_by_user_id: int
+    source_message_id: int | None
+    status: str  # "active" | "revoked" | "superseded"
+    created_at: str
+    updated_at: str
+    version: int = 1
+
+
+@dataclass(frozen=True)
+class SubjectiveNoteRecord:
+    id: int
+    chat_id: int
+    author_user_id: int
+    subject_user_id: int | None
+    subject_label: str
+    content: str
+    source_message_id: int | None
+    status: str  # "active" | "revoked"
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class MemoryCommandClarificationRecord:
+    chat_id: int
+    actor_user_id: int
+    source_message_id: int
+    pending_plan: dict[str, object]
+    candidates: tuple[dict[str, object], ...]
+    prompt_text: str
+    created_at: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class ReplyRequest:
+    """Rich request passed from GroupReplyService to PydanticGroupReplyClient."""
+
+    chat_id: int
+    user_id: int
+    message_id: int | None
+    user_message: str
+    sender_display_name: str = ""
+    sender_username: str | None = None
+    replied_message: str | None = None
+    replied_message_id: int | None = None
+    replied_author_id: int | None = None
+    replied_author_name: str | None = None
+    replied_author_is_bot: bool = False
+    conversation: tuple[tuple[str, str], ...] = ()
+    memories: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
+    dmit_allowed: bool = False
+    now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

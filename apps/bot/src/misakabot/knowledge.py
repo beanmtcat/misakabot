@@ -21,6 +21,35 @@ class DmitDocument(TypedDict):
     content: str
 
 
+class DmitKnowledgeHit(TypedDict):
+    title: str
+    url: str
+    snippet: str
+    score: int
+
+
+def extract_snippet_around_terms(text: str, terms: set[str], max_chars: int = 1200) -> str:
+    """Return a bounded window centered around the best keyword hit instead of only the prefix."""
+    if len(text) <= max_chars:
+        return text
+    lower = text.casefold()
+    hit_pos = -1
+    for term in sorted(terms, key=len, reverse=True):
+        pos = lower.find(term)
+        if pos >= 0:
+            hit_pos = pos
+            break
+    if hit_pos < 0:
+        return text[:max_chars]
+    half = max_chars // 2
+    start = max(0, hit_pos - half)
+    end = min(len(text), start + max_chars)
+    start = max(0, end - max_chars)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return f"{prefix}{text[start:end]}{suffix}"
+
+
 def _terms(text: str) -> set[str]:
     """Use short Chinese n-grams plus Latin words for dependency-free retrieval."""
     terms = {match.group().casefold() for match in re.finditer(r"[a-zA-Z0-9_./-]{2,}", text)}
@@ -46,9 +75,11 @@ def dmit_documents() -> tuple[DmitDocument, ...]:
     )
 
 
-def dmit_knowledge_for_query(query: str, limit: int = 3, chunk_size: int = 1800) -> tuple[str, ...]:
-    """Return relevant, source-linked chunks rather than the whole document set."""
+def search_dmit_knowledge(query: str, limit: int = 3, chunk_size: int = 1200) -> list[DmitKnowledgeHit]:
+    """Return ranked, snippet-centered hits for on-demand tool retrieval (empty if unrelated)."""
     query_terms = _terms(query.replace("大妈", "DMIT"))
+    if not query_terms:
+        return []
     ranked: list[tuple[int, DmitDocument]] = []
     for document in dmit_documents():
         title = document["title"].casefold()
@@ -58,8 +89,21 @@ def dmit_knowledge_for_query(query: str, limit: int = 3, chunk_size: int = 1800)
         if score:
             ranked.append((score, document))
     ranked.sort(key=lambda item: item[0], reverse=True)
-    selected = ranked[:limit]
-    if not selected:
+    return [
+        {
+            "title": document["title"],
+            "url": document["url"],
+            "snippet": extract_snippet_around_terms(document["content"], query_terms, max_chars=chunk_size),
+            "score": score,
+        }
+        for score, document in ranked[:limit]
+    ]
+
+
+def dmit_knowledge_for_query(query: str, limit: int = 3, chunk_size: int = 1800) -> tuple[str, ...]:
+    """Return relevant, source-linked chunks rather than the whole document set."""
+    hits = search_dmit_knowledge(query, limit=limit, chunk_size=chunk_size)
+    if not hits:
         return (
             (
                 f"{_ALIAS_NOTE}\nDMIT 官方中文文档已收录，但未找到与当前问题直接对应的条目。"
@@ -68,8 +112,8 @@ def dmit_knowledge_for_query(query: str, limit: int = 3, chunk_size: int = 1800)
         )
     return tuple(
         (
-            f"{_ALIAS_NOTE}\n[DMIT 官方文档：{document['title']}]\n"
-            f"来源：{document['url']}\n{document['content'][:chunk_size]}"
+            f"{_ALIAS_NOTE}\n[DMIT 官方文档：{hit['title']}]\n"
+            f"来源：{hit['url']}\n{hit['snippet']}"
         )
-        for _, document in selected
+        for hit in hits
     )

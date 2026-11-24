@@ -3,10 +3,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from time import monotonic
+from typing import TYPE_CHECKING
 
 from .domain import EMPTY_IDS
 from .gateway import AiogramGateway
 from .onboarding import OnboardingService
+
+if TYPE_CHECKING:
+    from .memory_agent import MemoryExtractionService
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -51,8 +57,13 @@ async def verification_expiry_worker(
     gateway: AiogramGateway | None = None,
     interval_seconds: int = 30,
     allowed_group_ids: frozenset[int] = EMPTY_IDS,
+    *,
+    group_message_retention_hours: int = 24,
+    memory_extractor: MemoryExtractionService | None = None,
+    memory_extraction_interval_seconds: int = 300,
 ) -> None:
-    """Keep join-request deadlines enforced even when nobody opens the verification page."""
+    """Keep join-request deadlines, 24h message retention, and memory extraction running."""
+    last_extraction_at = 0.0
     try:
         while True:
             if allowed_group_ids:
@@ -69,6 +80,24 @@ async def verification_expiry_worker(
                 _ = await _run_background_operation(
                     "housekeeping", gateway.process_scheduled_message_deletions
                 )
+            async def prune_group_chat() -> int:
+                cutoff = (
+                    datetime.now(timezone.utc) - timedelta(hours=group_message_retention_hours)
+                ).isoformat()
+                return onboarding.repository.prune_expired_group_messages(cutoff, batch_limit=500)
+
+            _ = await _run_background_operation("group_message_pruning", prune_group_chat)
+            if (
+                memory_extractor is not None
+                and allowed_group_ids
+                and (monotonic() - last_extraction_at) >= memory_extraction_interval_seconds
+            ):
+                last_extraction_at = monotonic()
+                for chat_id in allowed_group_ids:
+                    async def run_extract(cid: int = chat_id) -> int:
+                        return await memory_extractor.extract_for_chat(cid)
+
+                    _ = await _run_background_operation("memory_extraction", run_extract)
             await asyncio.sleep(interval_seconds)
     except asyncio.CancelledError:
         raise

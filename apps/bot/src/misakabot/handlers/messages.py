@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 from aiogram import Router
 from aiogram.types import Message
@@ -13,6 +14,70 @@ from .commands import is_management_command
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+
+def _is_capturable_group_text(message: Message) -> bool:
+    """Capture normal text or media captions only; exclude commands and empty service posts."""
+    text = (message.text or message.caption or "").strip()
+    if not text or text.startswith("/"):
+        return False
+    return True
+
+
+def _capture_group_message(
+    service: ModerationService,
+    message: Message,
+    *,
+    is_edit: bool = False,
+) -> None:
+    """Best-effort 24h chat & member identity capture; never blocks moderation or replies."""
+    if message.from_user is None or message.from_user.is_bot:
+        return
+    if not _is_capturable_group_text(message):
+        return
+    text = (message.text or message.caption or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sent_dt = message.date.astimezone(timezone.utc) if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
+    edited_iso: str | None = None
+    if is_edit:
+        edit_dt = message.edit_date
+        if isinstance(edit_dt, datetime):
+            edited_iso = (
+                edit_dt.astimezone(timezone.utc) if edit_dt.tzinfo else edit_dt.replace(tzinfo=timezone.utc)
+            ).isoformat()
+        elif isinstance(edit_dt, int):
+            edited_iso = datetime.fromtimestamp(edit_dt, tz=timezone.utc).isoformat()
+        else:
+            edited_iso = now_iso
+    try:
+        service.repository.upsert_group_member(
+            chat_id=message.chat.id,
+            user_id=message.from_user.id,
+            display_name=message.from_user.full_name,
+            username=message.from_user.username,
+            observed_at=sent_dt.isoformat(),
+        )
+        service.repository.upsert_group_message(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            user_id=message.from_user.id,
+            display_name=message.from_user.full_name,
+            username=message.from_user.username,
+            is_bot=False,
+            text=text,
+            reply_to_message_id=message.reply_to_message.message_id if message.reply_to_message else None,
+            sent_at=sent_dt.isoformat(),
+            now=now_iso,
+            edited_at=edited_iso,
+        )
+    except Exception:
+        logger.warning(
+            "group_context.capture_failed chat_id=%s message_id=%s is_edit=%s",
+            message.chat.id,
+            message.message_id,
+            is_edit,
+            exc_info=True,
+        )
 
 
 def review_reason(outcome: ModerationOutcome) -> str:
@@ -107,9 +172,20 @@ def build_message_router(
                     review_message_id = await service.gateway.send_moderation_review(
                         message.chat.id, message.message_id, outcome.event_id, review_reason(outcome)
                     )
-                    _ = service.repository.set_moderation_review_message(
-                        outcome.event_id, message.chat.id, review_message_id
+                    registered = service.repository.set_moderation_review_message(
+                        outcome.event_id,
+                        message.chat.id,
+                        review_message_id,
+                        expected_version=outcome.content_version,
                     )
+                    if not registered:
+                        try:
+                            await service.gateway.delete_message(message.chat.id, review_message_id)
+                        except Exception:
+                            logger.info(
+                                "moderation.stale_review_card_cleanup_failed chat_id=%s review_message_id=%s",
+                                message.chat.id, review_message_id,
+                            )
                 except Exception:
                     # The audit event remains pending even if Telegram cannot accept the
                     # card, so an administrator can still resolve it from the audit UI.
@@ -135,6 +211,7 @@ def build_message_router(
                         error,
                     )
                 return
+            _capture_group_message(service, message, is_edit=False)
             if outcome is not None and outcome.verdict is None and (
                 outcome.signals.is_suspicious or outcome.signals.requires_semantic_review
             ):
@@ -142,6 +219,87 @@ def build_message_router(
                 return
             await replies.handle(message)
 
+    async def capture_edited_message(message: Message) -> None:
+        if (
+            message.from_user is None
+            or message.from_user.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id not in allowed_group_ids
+        ):
+            return
+        incoming = MessageInput(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+            display_name=message.from_user.full_name,
+            text=message.text or message.caption or "",
+            media_type=message.content_type if message.content_type != "text" else None,
+        )
+        try:
+            is_group_admin = await service.gateway.is_group_administrator(
+                message.chat.id, message.from_user.id
+            )
+            if is_group_admin:
+                _ = service.record_administrator_message(incoming)
+                _capture_group_message(service, message, is_edit=True)
+                return
+        except Exception as error:
+            logger.warning(
+                "edited_message.group_admin_lookup_deferred chat_id=%s user_id=%s reason=%s",
+                message.chat.id,
+                message.from_user.id,
+                error,
+            )
+            return
+
+        outcome = await service.moderate(incoming, force_llm_review=False)
+        if outcome.action is Action.NEEDS_REVIEW:
+            try:
+                _ = service.repository.invalidate_group_message(
+                    message.chat.id,
+                    message.message_id,
+                    "invalidated",
+                    datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception:
+                logger.warning(
+                    "edited_message.invalidate_failed chat_id=%s message_id=%s",
+                    message.chat.id,
+                    message.message_id,
+                    exc_info=True,
+                )
+            if outcome.event_id is not None:
+                try:
+                    review_message_id = await service.gateway.send_moderation_review(
+                        message.chat.id, message.message_id, outcome.event_id, review_reason(outcome)
+                    )
+                    registered = service.repository.set_moderation_review_message(
+                        outcome.event_id,
+                        message.chat.id,
+                        review_message_id,
+                        expected_version=outcome.content_version,
+                    )
+                    if not registered:
+                        try:
+                            await service.gateway.delete_message(message.chat.id, review_message_id)
+                        except Exception:
+                            logger.info(
+                                "moderation.stale_review_card_cleanup_failed chat_id=%s review_message_id=%s",
+                                message.chat.id, review_message_id,
+                            )
+                except Exception:
+                    logger.exception(
+                        "moderation.edited_review_card_failed chat_id=%s message_id=%s event_id=%s",
+                        message.chat.id,
+                        message.message_id,
+                        outcome.event_id,
+                    )
+            return
+        if outcome.action in {Action.ALLOW, Action.RELEASE}:
+            _capture_group_message(service, message, is_edit=True)
+
     _ = router.message.register(moderate_incoming)
+    _ = router.edited_message.register(capture_edited_message)
 
     return router

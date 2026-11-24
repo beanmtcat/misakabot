@@ -1,26 +1,35 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
 from pathlib import Path
-from typing import LiteralString
+from typing import LiteralString, cast
 
 from typing_extensions import override
 
 from .database import DatabaseConnection, PostgresConnection, SqliteConnection
 from .domain import (
     Action,
+    ExtractionCursorRecord,
+    GroupMemberAliasRecord,
+    GroupMemberRecord,
+    GroupMessageRecord,
     MAX_GROUP_CHALLENGE_ATTEMPTS,
     JoinRequestInput,
+    LongTermMemoryRecord,
+    MemoryCommandClarificationRecord,
     MessageInput,
     ModerationVerdict,
     NormalizedMessage,
     OnboardingState,
     ReviewStatus,
+    SubjectiveNoteRecord,
     SuspicionSignals,
+    UserMemoryOptInRecord,
 )
 
 
@@ -41,6 +50,52 @@ def _optional_timestamp(value: object) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return _optional_text(value)
+
+
+def normalize_alias(alias: str) -> str:
+    """Normalize a group member alias for case- and whitespace-insensitive matching."""
+    return " ".join(alias.strip().split()).casefold()
+
+
+def _parse_json_value(value: object) -> object:
+    if isinstance(value, str):
+        try:
+            return cast(object, json.loads(value))
+        except ValueError:
+            return None
+    return value
+
+
+def _json_str_list(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        try:
+            loaded: object = cast(object, json.loads(value))
+        except ValueError:
+            return ()
+    else:
+        loaded = value
+    if not isinstance(loaded, list):
+        return ()
+    items = cast(list[object], loaded)
+    return tuple(item for item in items if isinstance(item, str) and item)
+
+
+def _json_str_dict(value: object) -> dict[str, str]:
+    if isinstance(value, str):
+        try:
+            loaded: object = cast(object, json.loads(value))
+        except ValueError:
+            return {}
+    else:
+        loaded = value
+    if not isinstance(loaded, dict):
+        return {}
+    mapping = cast(dict[object, object], loaded)
+    return {
+        k: v
+        for k, v in mapping.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
 
 
 @dataclass(frozen=True)
@@ -70,6 +125,7 @@ class ModerationReviewTarget:
     chat_id: int
     message_id: int
     user_id: int
+    content_version: int = 1
 
 
 class AuditRepository:
@@ -149,6 +205,10 @@ class AuditRepository:
                 _ = connection.execute("ALTER TABLE moderation_events ADD COLUMN reviewed_by_user_id INTEGER")
             if "reviewed_at" not in moderation_columns:
                 _ = connection.execute("ALTER TABLE moderation_events ADD COLUMN reviewed_at TEXT")
+            if "content_version" not in moderation_columns:
+                _ = connection.execute(
+                    "ALTER TABLE moderation_events ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1"
+                )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(member_onboarding)")}
             if "verification_flow" not in columns:
                 _ = connection.execute(
@@ -306,6 +366,194 @@ class AuditRepository:
                 ON webhook_updates(status, processed_at)
                 """
             )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_messages (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    username TEXT,
+                    is_bot INTEGER NOT NULL DEFAULT 0,
+                    text TEXT NOT NULL,
+                    reply_to_message_id INTEGER,
+                    sent_at TEXT NOT NULL,
+                    edited_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, message_id)
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_group_messages_chat_sent_msg
+                ON group_messages(chat_id, sent_at, message_id)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_members (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    username TEXT,
+                    display_name_history_json TEXT NOT NULL DEFAULT '[]',
+                    public_profile_json TEXT NOT NULL DEFAULT '{}',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, user_id)
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_group_members_chat_username
+                ON group_members(chat_id, username)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS long_term_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER,
+                    scope TEXT NOT NULL,
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    source_message_id INTEGER,
+                    source_author_id INTEGER,
+                    source_excerpt TEXT NOT NULL DEFAULT '',
+                    confirmation_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    version INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_long_term_memories_scope
+                ON long_term_memories(chat_id, scope, status, user_id)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_memory_opt_in (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    auto_extract_enabled INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    clear_generation INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(chat_id, user_id)
+                )
+                """
+            )
+            opt_in_cols = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(user_memory_opt_in)").fetchall()
+            }
+            if "clear_generation" not in opt_in_cols:
+                _ = connection.execute(
+                    "ALTER TABLE user_memory_opt_in ADD COLUMN clear_generation INTEGER NOT NULL DEFAULT 0"
+                )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_extraction_cursors (
+                    chat_id INTEGER PRIMARY KEY,
+                    last_sent_at TEXT NOT NULL,
+                    last_message_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_member_aliases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    subject_user_id INTEGER NOT NULL,
+                    alias TEXT NOT NULL,
+                    normalized_alias TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    created_by_user_id INTEGER NOT NULL,
+                    source_message_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_group_member_aliases_lookup
+                ON group_member_aliases(chat_id, status, normalized_alias)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_group_member_aliases_subject
+                ON group_member_aliases(chat_id, subject_user_id, status)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS member_subjective_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    author_user_id INTEGER NOT NULL,
+                    subject_user_id INTEGER,
+                    subject_label TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    source_message_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_member_subjective_notes_author
+                ON member_subjective_notes(chat_id, author_user_id, subject_user_id, status)
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_command_operations (
+                    chat_id INTEGER NOT NULL,
+                    command_message_id INTEGER NOT NULL,
+                    action_index INTEGER NOT NULL DEFAULT 0,
+                    actor_user_id INTEGER NOT NULL,
+                    intent TEXT NOT NULL,
+                    result_status TEXT NOT NULL,
+                    reply_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, command_message_id, action_index)
+                )
+                """
+            )
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_command_clarifications (
+                    chat_id INTEGER NOT NULL,
+                    actor_user_id INTEGER NOT NULL,
+                    source_message_id INTEGER NOT NULL,
+                    pending_plan_json TEXT NOT NULL,
+                    candidates_json TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, actor_user_id)
+                )
+                """
+            )
             connection.commit()
 
     def record(
@@ -335,8 +583,39 @@ class AuditRepository:
                     urls_json, signals_json, verdict_json, action, review_status, created_at, updated_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(chat_id, message_id) DO UPDATE SET
-                    verdict_json=excluded.verdict_json, action=excluded.action,
-                    review_status=excluded.review_status, updated_at=excluded.updated_at
+                    username=excluded.username,
+                    raw_text=excluded.raw_text,
+                    normalized_text=excluded.normalized_text,
+                    urls_json=excluded.urls_json,
+                    signals_json=excluded.signals_json,
+                    verdict_json=excluded.verdict_json,
+                    action=excluded.action,
+                    review_status=excluded.review_status,
+                    content_version=CASE
+                        WHEN moderation_events.raw_text <> excluded.raw_text
+                        THEN moderation_events.content_version + 1
+                        ELSE moderation_events.content_version
+                    END,
+                    review_message_id=CASE
+                        WHEN moderation_events.raw_text <> excluded.raw_text
+                             OR excluded.review_status <> 'pending'
+                        THEN NULL
+                        ELSE moderation_events.review_message_id
+                    END,
+                    reviewed_by_user_id=CASE
+                        WHEN moderation_events.raw_text <> excluded.raw_text THEN NULL
+                        ELSE moderation_events.reviewed_by_user_id
+                    END,
+                    reviewed_at=CASE
+                        WHEN moderation_events.raw_text <> excluded.raw_text THEN NULL
+                        ELSE moderation_events.reviewed_at
+                    END,
+                    updated_at=excluded.updated_at
+                WHERE moderation_events.review_status <> 'confirmed'
+                  AND (
+                      moderation_events.raw_text <> excluded.raw_text
+                      OR moderation_events.review_status NOT IN ('false_positive', 'resolving')
+                  )
                 """,
                 (
                     incoming.chat_id, incoming.message_id, incoming.user_id, incoming.username,
@@ -356,36 +635,92 @@ class AuditRepository:
                 raise RuntimeError("Saved moderation event was not found")
             return database_integer(row[0])
 
-    def set_moderation_review_message(self, event_id: int, chat_id: int, review_message_id: int) -> bool:
+    def moderation_event_version(self, event_id: int, chat_id: int) -> int | None:
+        row = self.query_one(
+            "SELECT content_version FROM moderation_events WHERE id=%s AND chat_id=%s",
+            (event_id, chat_id),
+        )
+        return database_integer(row["content_version"]) if row is not None else None
+
+    def set_moderation_review_message(
+        self,
+        event_id: int,
+        chat_id: int,
+        review_message_id: int,
+        *,
+        expected_version: int | None = None,
+    ) -> bool:
+        """Bind a Telegram review card ID strictly to the pending version it was sent for."""
         with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """UPDATE moderation_events SET review_message_id=%s
-                WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s""",
-                (review_message_id, event_id, chat_id, Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value),
-            )
+            if expected_version is not None:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET review_message_id=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s
+                      AND content_version=%s""",
+                    (
+                        review_message_id, event_id, chat_id,
+                        Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value, expected_version,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET review_message_id=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s""",
+                    (review_message_id, event_id, chat_id, Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value),
+                )
             connection.commit()
             return cursor.rowcount == 1
 
-    def claim_moderation_review(self, event_id: int, chat_id: int, now: str) -> ModerationReviewTarget | None:
-        """Atomically reserve one pending moderation card for an administrator decision."""
+    def claim_moderation_review(
+        self,
+        event_id: int,
+        chat_id: int,
+        now: str,
+        *,
+        review_message_id: int | None = None,
+    ) -> ModerationReviewTarget | None:
+        """Atomically reserve one pending moderation review for an administrator decision.
+
+        When ``review_message_id`` is supplied (Telegram card callback path), the event
+        must already have that exact card bound; ``review_message_id IS NULL`` is strictly
+        rejected so stale cards cannot claim a newly edited version before its card is bound.
+        Omitting ``review_message_id`` is reserved for non-card internal/API callers.
+        """
         with closing(self._connect()) as connection:
             _ = connection.execute("BEGIN IMMEDIATE")
-            cursor = connection.execute(
-                """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s""",
-                ("resolving", now, event_id, chat_id, Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value),
-            )
+            if review_message_id is not None:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s
+                      AND review_message_id=%s""",
+                    (
+                        "resolving", now, event_id, chat_id,
+                        Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value, review_message_id,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s""",
+                    ("resolving", now, event_id, chat_id, Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value),
+                )
             if cursor.rowcount != 1:
                 connection.rollback()
                 return None
             row = connection.execute(
-                "SELECT message_id,user_id FROM moderation_events WHERE id=%s AND chat_id=%s",
+                "SELECT message_id,user_id,content_version FROM moderation_events WHERE id=%s AND chat_id=%s",
                 (event_id, chat_id),
             ).fetchone()
             connection.commit()
         if row is None:
             return None
-        return ModerationReviewTarget(event_id, chat_id, database_integer(row[0]), database_integer(row[1]))
+        return ModerationReviewTarget(
+            event_id,
+            chat_id,
+            database_integer(row[0]),
+            database_integer(row[1]),
+            content_version=database_integer(row[2]),
+        )
 
     def complete_moderation_review(
         self,
@@ -395,23 +730,50 @@ class AuditRepository:
         action: Action,
         review_status: ReviewStatus,
         now: str,
+        *,
+        expected_version: int | None = None,
     ) -> bool:
         with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
-                reviewed_at=%s,updated_at=%s WHERE id=%s AND chat_id=%s AND review_status=%s""",
-                (action.value, review_status.value, actor_user_id, now, now, event_id, chat_id, "resolving"),
-            )
+            if expected_version is not None:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
+                    reviewed_at=%s,updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND review_status=%s AND content_version=%s""",
+                    (
+                        action.value, review_status.value, actor_user_id, now, now,
+                        event_id, chat_id, "resolving", expected_version,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
+                    reviewed_at=%s,updated_at=%s WHERE id=%s AND chat_id=%s AND review_status=%s""",
+                    (action.value, review_status.value, actor_user_id, now, now, event_id, chat_id, "resolving"),
+                )
             connection.commit()
             return cursor.rowcount == 1
 
-    def reopen_moderation_review(self, event_id: int, chat_id: int, now: str) -> None:
+    def reopen_moderation_review(
+        self,
+        event_id: int,
+        chat_id: int,
+        now: str,
+        *,
+        expected_version: int | None = None,
+    ) -> None:
         with closing(self._connect()) as connection:
-            _ = connection.execute(
-                """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                WHERE id=%s AND chat_id=%s AND review_status=%s""",
-                (ReviewStatus.PENDING.value, now, event_id, chat_id, "resolving"),
-            )
+            if expected_version is not None:
+                _ = connection.execute(
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND review_status=%s AND content_version=%s""",
+                    (ReviewStatus.PENDING.value, now, event_id, chat_id, "resolving", expected_version),
+                )
+            else:
+                _ = connection.execute(
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND review_status=%s""",
+                    (ReviewStatus.PENDING.value, now, event_id, chat_id, "resolving"),
+                )
             connection.commit()
 
     def query_all(self, sql: LiteralString, parameters: tuple[object, ...] | list[object] = ()) -> list[dict[str, object]]:
@@ -444,6 +806,14 @@ class AuditRepository:
             (chat_id, user_id),
         )
         return bool(row and row["memory_enabled"])
+
+    def user_memory_preference(self, chat_id: int, user_id: int) -> bool | None:
+        """Return explicit /memory on (True) or /memory off (False), or None if unset."""
+        row = self.query_one(
+            "SELECT memory_enabled FROM assistant_memory_preferences WHERE chat_id=%s AND user_id=%s",
+            (chat_id, user_id),
+        )
+        return bool(row["memory_enabled"]) if row is not None else None
 
     def set_assistant_memory_enabled(self, chat_id: int, user_id: int, enabled: bool, now: str) -> None:
         with closing(self._connect()) as connection:
@@ -525,6 +895,2195 @@ class AuditRepository:
                 )
                 """,
                 (chat_id, user_id, chat_id, user_id, keep),
+            )
+            connection.commit()
+
+    def assistant_context_with_timestamps(
+        self, chat_id: int, user_id: int, limit: int = 12
+    ) -> list[tuple[str, str, str]]:
+        rows = self.query_all(
+            """
+            SELECT role, content, created_at FROM assistant_messages
+            WHERE chat_id=%s AND user_id=%s
+            ORDER BY id DESC LIMIT %s
+            """,
+            (chat_id, user_id, limit),
+        )
+        return [
+            (str(row["role"]), str(row["content"]), _optional_timestamp(row["created_at"]) or "")
+            for row in reversed(rows)
+        ]
+
+    # --- 24h group chat message store ---
+
+    @staticmethod
+    def _row_to_group_message(row: dict[str, object]) -> GroupMessageRecord:
+        reply_id = row["reply_to_message_id"]
+        return GroupMessageRecord(
+            chat_id=database_integer(row["chat_id"]),
+            message_id=database_integer(row["message_id"]),
+            user_id=database_integer(row["user_id"]),
+            display_name=str(row["display_name"] or ""),
+            username=_optional_text(row["username"]),
+            is_bot=bool(row["is_bot"]),
+            text=str(row["text"] or ""),
+            reply_to_message_id=database_integer(reply_id) if reply_id is not None else None,
+            sent_at=_optional_timestamp(row["sent_at"]) or "",
+            edited_at=_optional_timestamp(row["edited_at"]),
+            status=str(row["status"]),
+        )
+
+    def upsert_group_message(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        display_name: str,
+        username: str | None,
+        is_bot: bool,
+        text: str,
+        reply_to_message_id: int | None,
+        sent_at: str,
+        now: str,
+        edited_at: str | None = None,
+    ) -> None:
+        """Store or idempotently update one active group message without resurrecting invalidated rows."""
+        with closing(self._connect()) as connection:
+            _ = connection.execute(
+                """
+                INSERT INTO group_messages(
+                    chat_id, message_id, user_id, display_name, username, is_bot,
+                    text, reply_to_message_id, sent_at, edited_at, status, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s)
+                ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                    display_name=CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE group_messages.display_name END,
+                    username=COALESCE(excluded.username, group_messages.username),
+                    text=CASE WHEN excluded.edited_at IS NOT NULL THEN excluded.text ELSE group_messages.text END,
+                    edited_at=COALESCE(excluded.edited_at, group_messages.edited_at),
+                    updated_at=excluded.updated_at
+                WHERE group_messages.status='active'
+                """,
+                (
+                    chat_id, message_id, user_id, display_name, username, is_bot,
+                    text, reply_to_message_id, sent_at, edited_at, now, now,
+                ),
+            )
+            connection.commit()
+
+    def invalidate_group_message(
+        self, chat_id: int, message_id: int, status: str, now: str
+    ) -> bool:
+        """Exclude a message from group context after confirmed ad review or bot deletion."""
+        if status not in {"invalidated", "deleted"}:
+            raise ValueError(f"Unsupported group message status: {status}")
+        return self.execute_write(
+            """
+            UPDATE group_messages SET status=%s, updated_at=%s
+            WHERE chat_id=%s AND message_id=%s
+            """,
+            (status, now, chat_id, message_id),
+        ) == 1
+
+    def prune_expired_group_messages(self, cutoff_iso: str, batch_limit: int = 500) -> int:
+        """Delete expired group chat messages in bounded batches."""
+        with closing(self._connect()) as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM group_messages
+                WHERE (chat_id, message_id) IN (
+                    SELECT chat_id, message_id FROM group_messages
+                    WHERE sent_at < %s
+                    ORDER BY sent_at ASC, message_id ASC
+                    LIMIT %s
+                )
+                """,
+                (cutoff_iso, batch_limit),
+            )
+            connection.commit()
+            return int(cursor.rowcount)
+
+    def get_group_message(
+        self, chat_id: int, message_id: int, cutoff_iso: str
+    ) -> GroupMessageRecord | None:
+        row = self.query_one(
+            """
+            SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                   text, reply_to_message_id, sent_at, edited_at, status
+            FROM group_messages
+            WHERE chat_id=%s AND message_id=%s AND status='active' AND sent_at >= %s
+            """,
+            (chat_id, message_id, cutoff_iso),
+        )
+        return self._row_to_group_message(row) if row is not None else None
+
+    def recent_group_messages(
+        self,
+        chat_id: int,
+        cutoff_iso: str,
+        *,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
+        limit: int = 40,
+    ) -> list[GroupMessageRecord]:
+        effective_since = max(cutoff_iso, since_iso) if since_iso else cutoff_iso
+        if until_iso is not None:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active'
+                  AND sent_at >= %s AND sent_at <= %s
+                ORDER BY sent_at DESC, message_id DESC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, until_iso, limit),
+            )
+        else:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active' AND sent_at >= %s
+                ORDER BY sent_at DESC, message_id DESC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, limit),
+            )
+        return [self._row_to_group_message(row) for row in reversed(rows)]
+
+    def list_group_messages_page(
+        self,
+        chat_id: int,
+        cutoff_iso: str,
+        *,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
+        after_sent_at: str | None = None,
+        after_message_id: int = 0,
+        limit: int = 100,
+    ) -> list[GroupMessageRecord]:
+        """Iterate active group messages chronologically using keyset pagination."""
+        effective_since = max(cutoff_iso, since_iso) if since_iso else cutoff_iso
+        if after_sent_at is not None and until_iso is not None:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active'
+                  AND sent_at >= %s AND sent_at <= %s
+                  AND (sent_at > %s OR (sent_at = %s AND message_id > %s))
+                ORDER BY sent_at ASC, message_id ASC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, until_iso, after_sent_at, after_sent_at, after_message_id, limit),
+            )
+        elif after_sent_at is not None:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active'
+                  AND sent_at >= %s
+                  AND (sent_at > %s OR (sent_at = %s AND message_id > %s))
+                ORDER BY sent_at ASC, message_id ASC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, after_sent_at, after_sent_at, after_message_id, limit),
+            )
+        elif until_iso is not None:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active'
+                  AND sent_at >= %s AND sent_at <= %s
+                ORDER BY sent_at ASC, message_id ASC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, until_iso, limit),
+            )
+        else:
+            rows = self.query_all(
+                """
+                SELECT chat_id, message_id, user_id, display_name, username, is_bot,
+                       text, reply_to_message_id, sent_at, edited_at, status
+                FROM group_messages
+                WHERE chat_id=%s AND status='active' AND sent_at >= %s
+                ORDER BY sent_at ASC, message_id ASC
+                LIMIT %s
+                """,
+                (chat_id, effective_since, limit),
+            )
+        return [self._row_to_group_message(row) for row in rows]
+
+    def search_group_messages(
+        self,
+        chat_id: int,
+        terms: set[str],
+        cutoff_iso: str,
+        *,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
+        limit: int = 15,
+        max_scan_messages: int = 4000,
+    ) -> list[GroupMessageRecord]:
+        """Scan indexed active messages across the full retention window and return top matches."""
+        if not terms:
+            return self.recent_group_messages(
+                chat_id, cutoff_iso, since_iso=since_iso, until_iso=until_iso, limit=limit
+            )
+        scored: list[tuple[int, str, int, GroupMessageRecord]] = []
+        after_sent_at: str | None = None
+        after_message_id = 0
+        scanned = 0
+        page_size = 200
+        while scanned < max_scan_messages:
+            page = self.list_group_messages_page(
+                chat_id,
+                cutoff_iso,
+                since_iso=since_iso,
+                until_iso=until_iso,
+                after_sent_at=after_sent_at,
+                after_message_id=after_message_id,
+                limit=min(page_size, max_scan_messages - scanned),
+            )
+            if not page:
+                break
+            scanned += len(page)
+            for item in page:
+                haystack = f"{item.display_name} {item.username or ''} {item.text}".casefold()
+                score = sum(
+                    min(haystack.count(term), 3) * (3 if len(term) >= 3 else 1)
+                    for term in terms
+                    if term in haystack
+                )
+                if score > 0:
+                    scored.append((score, item.sent_at, item.message_id, item))
+            last = page[-1]
+            after_sent_at = last.sent_at
+            after_message_id = last.message_id
+            if len(page) < page_size:
+                break
+        scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+        selected = [entry[3] for entry in scored[:limit]]
+        selected.sort(key=lambda item: (item.sent_at, item.message_id))
+        return selected
+
+    def get_reply_chain(
+        self,
+        chat_id: int,
+        message_id: int,
+        cutoff_iso: str,
+        *,
+        max_depth: int = 8,
+    ) -> list[GroupMessageRecord]:
+        """Follow reply_to_message_id inside one chat within retention bounds."""
+        chain: list[GroupMessageRecord] = []
+        seen: set[int] = set()
+        current_id: int | None = message_id
+        while current_id is not None and len(chain) < max_depth and current_id not in seen:
+            seen.add(current_id)
+            record = self.get_group_message(chat_id, current_id, cutoff_iso)
+            if record is None:
+                break
+            chain.append(record)
+            current_id = record.reply_to_message_id
+        chain.reverse()
+        return chain
+
+    # --- Group member identity profiles ---
+
+    @staticmethod
+    def _row_to_group_member(row: dict[str, object]) -> GroupMemberRecord:
+        return GroupMemberRecord(
+            chat_id=database_integer(row["chat_id"]),
+            user_id=database_integer(row["user_id"]),
+            display_name=str(row["display_name"] or ""),
+            username=_optional_text(row["username"]),
+            display_name_history=_json_str_list(row["display_name_history_json"]),
+            public_profile=_json_str_dict(row["public_profile_json"]),
+            first_seen_at=_optional_timestamp(row["first_seen_at"]) or "",
+            last_seen_at=_optional_timestamp(row["last_seen_at"]) or "",
+        )
+
+    def upsert_group_member(
+        self,
+        *,
+        chat_id: int,
+        user_id: int,
+        display_name: str,
+        username: str | None,
+        observed_at: str,
+    ) -> None:
+        """Record observed identity keyed strictly by (chat_id, user_id)."""
+        cleaned_name = display_name.strip()
+        cleaned_username = username.strip().lstrip("@") if username and username.strip() else None
+        existing = self.get_group_member(chat_id, user_id)
+        history = list(existing.display_name_history) if existing else []
+        if existing and existing.display_name and cleaned_name and existing.display_name != cleaned_name:
+            if existing.display_name not in history:
+                history.append(existing.display_name)
+                history = history[-10:]
+        effective_name = cleaned_name or (existing.display_name if existing else "")
+        first_seen = existing.first_seen_at if existing and existing.first_seen_at < observed_at else observed_at
+        last_seen = existing.last_seen_at if existing and existing.last_seen_at > observed_at else observed_at
+        with closing(self._connect()) as connection:
+            _ = connection.execute(
+                """
+                INSERT INTO group_members(
+                    chat_id, user_id, display_name, username,
+                    display_name_history_json, public_profile_json,
+                    first_seen_at, last_seen_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    username=excluded.username,
+                    display_name_history_json=excluded.display_name_history_json,
+                    first_seen_at=excluded.first_seen_at,
+                    last_seen_at=excluded.last_seen_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    chat_id, user_id, effective_name, cleaned_username,
+                    self._json_value(json.dumps(history, ensure_ascii=False)),
+                    self._json_value(json.dumps(existing.public_profile if existing else {}, ensure_ascii=False)),
+                    first_seen, last_seen, observed_at,
+                ),
+            )
+            connection.commit()
+
+    def get_group_member(self, chat_id: int, user_id: int) -> GroupMemberRecord | None:
+        row = self.query_one(
+            """
+            SELECT chat_id, user_id, display_name, username,
+                   display_name_history_json, public_profile_json,
+                   first_seen_at, last_seen_at
+            FROM group_members
+            WHERE chat_id=%s AND user_id=%s
+            """,
+            (chat_id, user_id),
+        )
+        return self._row_to_group_member(row) if row is not None else None
+
+    def update_member_public_profile(
+        self, chat_id: int, user_id: int, field: str, value: str, now: str
+    ) -> None:
+        """Persist a self-confirmed public profile field (e.g. nickname/intro/tech_stack)."""
+        existing = self.get_group_member(chat_id, user_id)
+        if existing is None:
+            self.upsert_group_member(
+                chat_id=chat_id, user_id=user_id, display_name="", username=None, observed_at=now
+            )
+            profile: dict[str, str] = {}
+        else:
+            profile = dict(existing.public_profile)
+        old_nick = profile.get("nickname", "") if field == "nickname" else ""
+        cleaned = value.strip()[:300]
+        if cleaned:
+            profile[field] = cleaned
+        else:
+            _ = profile.pop(field, None)
+        _ = self.execute_write(
+            """
+            UPDATE group_members SET public_profile_json=%s, updated_at=%s
+            WHERE chat_id=%s AND user_id=%s
+            """,
+            (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, user_id),
+        )
+        if field == "nickname":
+            if old_nick and normalize_alias(old_nick) != normalize_alias(cleaned):
+                _ = self.revoke_member_alias(
+                    chat_id=chat_id,
+                    subject_user_id=user_id,
+                    alias=old_nick,
+                    now=now,
+                    origin="self",
+                    sync_profile=False,
+                )
+            if cleaned:
+                _ = self.set_member_alias(
+                    chat_id=chat_id,
+                    subject_user_id=user_id,
+                    alias=cleaned,
+                    origin="self",
+                    created_by_user_id=user_id,
+                    source_message_id=None,
+                    now=now,
+                )
+
+    def find_group_members(
+        self, chat_id: int, member_ref: str, *, limit: int = 10
+    ) -> list[GroupMemberRecord]:
+        """Resolve a member reference inside one group without merging distinct user_ids."""
+        ref = member_ref.strip()
+        if not ref:
+            return []
+        if ref.isdigit():
+            direct = self.get_group_member(chat_id, int(ref))
+            return [direct] if direct is not None else []
+        rows = self.query_all(
+            """
+            SELECT chat_id, user_id, display_name, username,
+                   display_name_history_json, public_profile_json,
+                   first_seen_at, last_seen_at
+            FROM group_members
+            WHERE chat_id=%s
+            ORDER BY last_seen_at DESC
+            LIMIT 500
+            """,
+            (chat_id,),
+        )
+        members = [self._row_to_group_member(row) for row in rows]
+        if ref.startswith("@"):
+            needle = ref[1:].casefold()
+            return [m for m in members if m.username and m.username.casefold() == needle][:limit]
+        needle = ref.casefold()
+        norm_ref = normalize_alias(ref)
+        alias_rows = self.query_all(
+            """
+            SELECT DISTINCT subject_user_id
+            FROM group_member_aliases
+            WHERE chat_id=%s AND normalized_alias=%s AND status='active'
+            """,
+            (chat_id, norm_ref),
+        )
+        alias_user_ids = {database_integer(row["subject_user_id"]) for row in alias_rows}
+        exact_by_id: dict[int, GroupMemberRecord] = {}
+        for m in members:
+            nick = m.public_profile.get("nickname", "")
+            if (
+                m.user_id in alias_user_ids
+                or (nick and normalize_alias(nick) == norm_ref)
+                or m.display_name.casefold() == needle
+                or (m.username is not None and m.username.casefold() == needle)
+            ):
+                exact_by_id[m.user_id] = m
+        for uid in sorted(alias_user_ids):
+            if uid not in exact_by_id:
+                fetched = self.get_group_member(chat_id, uid)
+                if fetched is not None:
+                    exact_by_id[uid] = fetched
+                else:
+                    exact_by_id[uid] = GroupMemberRecord(
+                        chat_id=chat_id,
+                        user_id=uid,
+                        display_name="",
+                        username=None,
+                        display_name_history=(),
+                        public_profile={},
+                        first_seen_at="",
+                        last_seen_at="",
+                    )
+        if exact_by_id:
+            return list(exact_by_id.values())[:limit]
+        history_matches = [
+            m for m in members
+            if any(prev.casefold() == needle for prev in m.display_name_history)
+            or needle in m.display_name.casefold()
+        ]
+        return history_matches[:limit]
+
+    # --- Group member aliases, subjective notes, idempotency, clarifications ---
+
+    @staticmethod
+    def _row_to_member_alias(row: object) -> GroupMemberAliasRecord:
+        if isinstance(row, dict):
+            mapping = cast(dict[str, object], row)
+            src_msg = mapping["source_message_id"]
+            return GroupMemberAliasRecord(
+                id=database_integer(mapping["id"]),
+                chat_id=database_integer(mapping["chat_id"]),
+                subject_user_id=database_integer(mapping["subject_user_id"]),
+                alias=str(mapping["alias"]),
+                normalized_alias=str(mapping["normalized_alias"]),
+                origin=str(mapping["origin"]),
+                created_by_user_id=database_integer(mapping["created_by_user_id"]),
+                source_message_id=database_integer(src_msg) if src_msg is not None else None,
+                status=str(mapping["status"]),
+                version=database_integer(mapping["version"]),
+                created_at=_optional_timestamp(mapping["created_at"]) or "",
+                updated_at=_optional_timestamp(mapping["updated_at"]) or "",
+            )
+        seq = cast(tuple[object, ...], row)
+        src_msg = seq[7]
+        return GroupMemberAliasRecord(
+            id=database_integer(seq[0]),
+            chat_id=database_integer(seq[1]),
+            subject_user_id=database_integer(seq[2]),
+            alias=str(seq[3]),
+            normalized_alias=str(seq[4]),
+            origin=str(seq[5]),
+            created_by_user_id=database_integer(seq[6]),
+            source_message_id=database_integer(src_msg) if src_msg is not None else None,
+            status=str(seq[8]),
+            version=database_integer(seq[9]),
+            created_at=_optional_timestamp(seq[10]) or "",
+            updated_at=_optional_timestamp(seq[11]) or "",
+        )
+
+    @staticmethod
+    def _row_to_subjective_note(row: object) -> SubjectiveNoteRecord:
+        if isinstance(row, dict):
+            mapping = cast(dict[str, object], row)
+            subj = mapping["subject_user_id"]
+            src_msg = mapping["source_message_id"]
+            return SubjectiveNoteRecord(
+                id=database_integer(mapping["id"]),
+                chat_id=database_integer(mapping["chat_id"]),
+                author_user_id=database_integer(mapping["author_user_id"]),
+                subject_user_id=database_integer(subj) if subj is not None else None,
+                subject_label=str(mapping["subject_label"] or ""),
+                content=str(mapping["content"]),
+                source_message_id=database_integer(src_msg) if src_msg is not None else None,
+                status=str(mapping["status"]),
+                created_at=_optional_timestamp(mapping["created_at"]) or "",
+                updated_at=_optional_timestamp(mapping["updated_at"]) or "",
+            )
+        seq = cast(tuple[object, ...], row)
+        subj = seq[3]
+        src_msg = seq[6]
+        return SubjectiveNoteRecord(
+            id=database_integer(seq[0]),
+            chat_id=database_integer(seq[1]),
+            author_user_id=database_integer(seq[2]),
+            subject_user_id=database_integer(subj) if subj is not None else None,
+            subject_label=str(seq[4] or ""),
+            content=str(seq[5]),
+            source_message_id=database_integer(src_msg) if src_msg is not None else None,
+            status=str(seq[7]),
+            created_at=_optional_timestamp(seq[8]) or "",
+            updated_at=_optional_timestamp(seq[9]) or "",
+        )
+
+    def set_member_alias(
+        self,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        alias: str,
+        origin: str,
+        created_by_user_id: int,
+        source_message_id: int | None,
+        now: str,
+    ) -> tuple[GroupMemberAliasRecord, bool]:
+        """Add an active alias for a member idempotently without erasing other aliases."""
+        cleaned = " ".join(alias.strip().split())[:64]
+        norm = normalize_alias(cleaned)
+        if not norm:
+            raise ValueError("Alias must not be empty")
+        with closing(self._connect()) as connection:
+            existing_row = connection.execute(
+                """
+                SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                       created_by_user_id, source_message_id, status, version, created_at, updated_at
+                FROM group_member_aliases
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id, subject_user_id, norm),
+            ).fetchone()
+            if existing_row is not None:
+                return self._row_to_member_alias(existing_row), False
+            cursor = connection.execute(
+                """
+                INSERT INTO group_member_aliases(
+                    chat_id, subject_user_id, alias, normalized_alias, origin,
+                    created_by_user_id, source_message_id, status, version, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, %s)
+                RETURNING id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                          created_by_user_id, source_message_id, status, version, created_at, updated_at
+                """,
+                (
+                    chat_id, subject_user_id, cleaned, norm, origin,
+                    created_by_user_id, source_message_id, now, now,
+                ),
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            connection.commit()
+            return self._row_to_member_alias(row), True
+
+    def replace_member_alias(
+        self,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        old_alias: str,
+        new_alias: str,
+        origin: str,
+        actor_user_id: int,
+        source_message_id: int | None,
+        now: str,
+    ) -> GroupMemberAliasRecord | None:
+        """Supersede an existing active alias with a new one and bump its version."""
+        old_norm = normalize_alias(old_alias)
+        cleaned_new = " ".join(new_alias.strip().split())[:64]
+        new_norm = normalize_alias(cleaned_new)
+        if not old_norm or not new_norm:
+            return None
+        old_origin = ""
+        with closing(self._connect()) as connection:
+            old_row = connection.execute(
+                """
+                SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                       created_by_user_id, source_message_id, status, version, created_at, updated_at
+                FROM group_member_aliases
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id, subject_user_id, old_norm),
+            ).fetchone()
+            if old_row is None:
+                return None
+            old_record = self._row_to_member_alias(old_row)
+            old_origin = old_record.origin
+            if old_norm == new_norm:
+                return old_record
+            _ = connection.execute(
+                """
+                UPDATE group_member_aliases
+                SET status='superseded', updated_at=%s
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+                """,
+                (now, chat_id, subject_user_id, old_norm),
+            )
+            existing_new = connection.execute(
+                """
+                SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                       created_by_user_id, source_message_id, status, version, created_at, updated_at
+                FROM group_member_aliases
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id, subject_user_id, new_norm),
+            ).fetchone()
+            if existing_new is not None:
+                connection.commit()
+                result = self._row_to_member_alias(existing_new)
+            else:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO group_member_aliases(
+                        chat_id, subject_user_id, alias, normalized_alias, origin,
+                        created_by_user_id, source_message_id, status, version, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s)
+                    RETURNING id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                              created_by_user_id, source_message_id, status, version, created_at, updated_at
+                    """,
+                    (
+                        chat_id, subject_user_id, cleaned_new, new_norm, origin,
+                        actor_user_id, source_message_id, old_record.version + 1, now, now,
+                    ),
+                )
+                row = cursor.fetchone()
+                assert row is not None
+                connection.commit()
+                result = self._row_to_member_alias(row)
+        if old_origin == "self":
+            member = self.get_group_member(chat_id, subject_user_id)
+            if member is not None and normalize_alias(member.public_profile.get("nickname", "")) == old_norm:
+                profile = dict(member.public_profile)
+                profile["nickname"] = cleaned_new
+                _ = self.execute_write(
+                    """
+                    UPDATE group_members SET public_profile_json=%s, updated_at=%s
+                    WHERE chat_id=%s AND user_id=%s
+                    """,
+                    (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, subject_user_id),
+                )
+        return result
+
+    def revoke_member_alias(
+        self,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        alias: str,
+        now: str,
+        origin: str | None = None,
+        sync_profile: bool = True,
+    ) -> int:
+        """Revoke active alias(es) for one member in one group."""
+        norm = normalize_alias(alias)
+        if not norm:
+            return 0
+        if origin is not None:
+            updated = self.execute_write(
+                """
+                UPDATE group_member_aliases
+                SET status='revoked', updated_at=%s
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s
+                  AND origin=%s AND status='active'
+                """,
+                (now, chat_id, subject_user_id, norm, origin),
+            )
+        else:
+            updated = self.execute_write(
+                """
+                UPDATE group_member_aliases
+                SET status='revoked', updated_at=%s
+                WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s
+                  AND status='active'
+                """,
+                (now, chat_id, subject_user_id, norm),
+            )
+        if sync_profile:
+            member = self.get_group_member(chat_id, subject_user_id)
+            if member is not None and normalize_alias(member.public_profile.get("nickname", "")) == norm:
+                profile = dict(member.public_profile)
+                _ = profile.pop("nickname", None)
+                _ = self.execute_write(
+                    """
+                    UPDATE group_members SET public_profile_json=%s, updated_at=%s
+                    WHERE chat_id=%s AND user_id=%s
+                    """,
+                    (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, subject_user_id),
+                )
+                if updated == 0:
+                    updated = 1
+        return updated
+
+    def list_member_aliases(
+        self,
+        chat_id: int,
+        *,
+        subject_user_id: int | None = None,
+        alias: str | None = None,
+        active_only: bool = True,
+        limit: int = 50,
+    ) -> list[GroupMemberAliasRecord]:
+        rows = self.query_all(
+            """
+            SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                   created_by_user_id, source_message_id, status, version, created_at, updated_at
+            FROM group_member_aliases
+            WHERE chat_id=%s
+            ORDER BY id DESC
+            LIMIT 500
+            """,
+            (chat_id,),
+        )
+        records = [self._row_to_member_alias(row) for row in rows]
+        norm_target = normalize_alias(alias) if alias is not None else None
+        filtered = [
+            rec
+            for rec in records
+            if (not active_only or rec.status == "active")
+            and (subject_user_id is None or rec.subject_user_id == subject_user_id)
+            and (norm_target is None or rec.normalized_alias == norm_target)
+        ]
+        return filtered[:limit]
+
+    def find_aliases_mentioned_in_text(
+        self, chat_id: int, text: str, *, limit: int = 10
+    ) -> list[GroupMemberAliasRecord]:
+        """Return active group aliases whose normalized form appears in text."""
+        lowered = normalize_alias(text)
+        if not lowered:
+            return []
+        active = self.list_member_aliases(chat_id, active_only=True, limit=300)
+        matched = [
+            rec for rec in active
+            if len(rec.normalized_alias) >= 2 and rec.normalized_alias in lowered
+        ]
+        return matched[:limit]
+
+    def add_subjective_note(
+        self,
+        *,
+        chat_id: int,
+        author_user_id: int,
+        subject_user_id: int | None,
+        subject_label: str,
+        content: str,
+        source_message_id: int | None,
+        now: str,
+    ) -> tuple[SubjectiveNoteRecord, bool]:
+        """Store a personal subjective note strictly scoped to (chat_id, author_user_id)."""
+        cleaned = content.strip()[:400]
+        label = subject_label.strip()[:120]
+        with closing(self._connect()) as connection:
+            if subject_user_id is not None:
+                existing = connection.execute(
+                    """
+                    SELECT id, chat_id, author_user_id, subject_user_id, subject_label,
+                           content, source_message_id, status, created_at, updated_at
+                    FROM member_subjective_notes
+                    WHERE chat_id=%s AND author_user_id=%s AND subject_user_id=%s
+                      AND content=%s AND status='active'
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (chat_id, author_user_id, subject_user_id, cleaned),
+                ).fetchone()
+            else:
+                existing = connection.execute(
+                    """
+                    SELECT id, chat_id, author_user_id, subject_user_id, subject_label,
+                           content, source_message_id, status, created_at, updated_at
+                    FROM member_subjective_notes
+                    WHERE chat_id=%s AND author_user_id=%s AND subject_user_id IS NULL
+                      AND subject_label=%s AND content=%s AND status='active'
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (chat_id, author_user_id, label, cleaned),
+                ).fetchone()
+            if existing is not None:
+                return self._row_to_subjective_note(existing), False
+            cursor = connection.execute(
+                """
+                INSERT INTO member_subjective_notes(
+                    chat_id, author_user_id, subject_user_id, subject_label,
+                    content, source_message_id, status, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s)
+                RETURNING id, chat_id, author_user_id, subject_user_id, subject_label,
+                          content, source_message_id, status, created_at, updated_at
+                """,
+                (
+                    chat_id, author_user_id, subject_user_id, label,
+                    cleaned, source_message_id, now, now,
+                ),
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            connection.commit()
+            return self._row_to_subjective_note(row), True
+
+    def list_subjective_notes(
+        self,
+        chat_id: int,
+        author_user_id: int,
+        *,
+        subject_user_id: int | None = None,
+        active_only: bool = True,
+        limit: int = 20,
+    ) -> list[SubjectiveNoteRecord]:
+        """List subjective notes strictly for one author inside one group."""
+        rows = self.query_all(
+            """
+            SELECT id, chat_id, author_user_id, subject_user_id, subject_label,
+                   content, source_message_id, status, created_at, updated_at
+            FROM member_subjective_notes
+            WHERE chat_id=%s AND author_user_id=%s
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (chat_id, author_user_id),
+        )
+        records = [self._row_to_subjective_note(row) for row in rows]
+        filtered = [
+            rec
+            for rec in records
+            if (not active_only or rec.status == "active")
+            and (subject_user_id is None or rec.subject_user_id == subject_user_id)
+        ]
+        return filtered[:limit]
+
+    def revoke_subjective_notes_matching(
+        self,
+        *,
+        chat_id: int,
+        author_user_id: int,
+        query: str,
+        subject_user_id: int | None = None,
+        now: str,
+    ) -> int:
+        """Revoke active subjective notes owned by author_user_id matching query/subject."""
+        notes = self.list_subjective_notes(
+            chat_id, author_user_id, subject_user_id=subject_user_id, active_only=True, limit=100
+        )
+        needle = query.strip().casefold()
+        matched_ids = [
+            note.id
+            for note in notes
+            if not needle
+            or needle in note.content.casefold()
+            or needle in note.subject_label.casefold()
+        ]
+        if not matched_ids:
+            return 0
+        revoked = 0
+        with closing(self._connect()) as connection:
+            for note_id in matched_ids:
+                cursor = connection.execute(
+                    """
+                    UPDATE member_subjective_notes
+                    SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND author_user_id=%s AND status='active'
+                    """,
+                    (now, note_id, chat_id, author_user_id),
+                )
+                revoked += max(cursor.rowcount, 0)
+            connection.commit()
+        return revoked
+
+    def revoke_personal_memories_matching(
+        self, chat_id: int, user_id: int, query: str, now: str
+    ) -> int:
+        """Revoke confirmed/candidate personal memories matching a natural-language description."""
+        needle = query.strip().casefold()
+        if not needle:
+            return 0
+        rows = self.query_all(
+            """
+            SELECT id, content, memory_key
+            FROM long_term_memories
+            WHERE chat_id=%s AND user_id=%s AND scope='user' AND status IN ('confirmed', 'candidate')
+            """,
+            (chat_id, user_id),
+        )
+        matched_ids = [
+            database_integer(row["id"])
+            for row in rows
+            if needle in str(row["content"]).casefold()
+            or (row["memory_key"] and needle in str(row["memory_key"]).casefold())
+        ]
+        legacy_rows = self.query_all(
+            """
+            SELECT id, content FROM assistant_user_memories
+            WHERE chat_id=%s AND user_id=%s
+            """,
+            (chat_id, user_id),
+        )
+        legacy_ids = [
+            database_integer(row["id"])
+            for row in legacy_rows
+            if needle in str(row["content"]).casefold()
+        ]
+        revoked = 0
+        with closing(self._connect()) as connection:
+            for mem_id in matched_ids:
+                cursor = connection.execute(
+                    """
+                    UPDATE long_term_memories SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND user_id=%s AND scope='user'
+                    """,
+                    (now, mem_id, chat_id, user_id),
+                )
+                revoked += max(cursor.rowcount, 0)
+            for leg_id in legacy_ids:
+                cursor = connection.execute(
+                    "DELETE FROM assistant_user_memories WHERE id=%s AND chat_id=%s AND user_id=%s",
+                    (leg_id, chat_id, user_id),
+                )
+                revoked += max(cursor.rowcount, 0)
+            connection.commit()
+        return revoked
+
+    def find_personal_memory_candidates(
+        self, chat_id: int, user_id: int, query: str
+    ) -> list[dict[str, object]]:
+        """Find candidate personal memories (structured + legacy assistant_user_memories) without modifying DB."""
+        needle = query.strip().casefold()
+        if not needle:
+            return []
+        candidates: list[dict[str, object]] = []
+        rows = self.query_all(
+            """
+            SELECT id, content, memory_key, version
+            FROM long_term_memories
+            WHERE chat_id=%s AND user_id=%s AND scope='user' AND status IN ('confirmed', 'candidate')
+            ORDER BY id ASC
+            """,
+            (chat_id, user_id),
+        )
+        for row in rows:
+            content = str(row["content"])
+            mkey = str(row["memory_key"] or "")
+            if needle in content.casefold() or (mkey and needle in mkey.casefold()):
+                candidates.append(
+                    {
+                        "kind": "long_term_user",
+                        "id": database_integer(row["id"]),
+                        "version": database_integer(row["version"]),
+                        "content": content,
+                    }
+                )
+        legacy_rows = self.query_all(
+            """
+            SELECT id, content FROM assistant_user_memories
+            WHERE chat_id=%s AND user_id=%s
+            ORDER BY id ASC
+            """,
+            (chat_id, user_id),
+        )
+        for row in legacy_rows:
+            content = str(row["content"])
+            if needle in content.casefold():
+                candidates.append(
+                    {
+                        "kind": "legacy_user",
+                        "id": database_integer(row["id"]),
+                        "version": 1,
+                        "content": content,
+                    }
+                )
+        return candidates
+
+    def find_group_memory_candidates(
+        self, chat_id: int, query: str
+    ) -> list[dict[str, object]]:
+        """Find candidate group memories without modifying DB."""
+        needle = query.strip().casefold()
+        if not needle:
+            return []
+        rows = self.query_all(
+            """
+            SELECT id, content, memory_key, version
+            FROM long_term_memories
+            WHERE chat_id=%s AND scope='group' AND user_id IS NULL
+              AND status IN ('confirmed', 'candidate')
+            ORDER BY id ASC
+            """,
+            (chat_id,),
+        )
+        candidates: list[dict[str, object]] = []
+        for row in rows:
+            content = str(row["content"])
+            mkey = str(row["memory_key"] or "")
+            if needle in content.casefold() or (mkey and needle in mkey.casefold()):
+                candidates.append(
+                    {
+                        "kind": "long_term_group",
+                        "id": database_integer(row["id"]),
+                        "version": database_integer(row["version"]),
+                        "content": content,
+                    }
+                )
+        return candidates
+
+    def find_subjective_note_candidates(
+        self,
+        chat_id: int,
+        author_user_id: int,
+        query: str,
+        *,
+        subject_user_id: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Find candidate subjective notes owned by author_user_id without modifying DB."""
+        needle = query.strip().casefold()
+        if not needle and subject_user_id is None:
+            return []
+        notes = self.list_subjective_notes(
+            chat_id, author_user_id, subject_user_id=subject_user_id, active_only=True, limit=100
+        )
+        candidates: list[dict[str, object]] = []
+        for note in reversed(notes):
+            if (
+                not needle
+                or needle in note.content.casefold()
+                or needle in note.subject_label.casefold()
+            ):
+                candidates.append(
+                    {
+                        "kind": "subjective_note",
+                        "id": note.id,
+                        "updated_at": note.updated_at,
+                        "subject_label": note.subject_label,
+                        "content": note.content,
+                    }
+                )
+        return candidates
+
+    def get_user_clear_generation(self, chat_id: int, user_id: int) -> int:
+        """Return the current monotonic clear generation for (chat_id, user_id)."""
+        row = self.query_one(
+            "SELECT clear_generation FROM user_memory_opt_in WHERE chat_id=%s AND user_id=%s",
+            (chat_id, user_id),
+        )
+        if row is None or row["clear_generation"] is None:
+            return 0
+        return database_integer(row["clear_generation"])
+
+    def run_memory_command_atomic(
+        self,
+        *,
+        chat_id: int,
+        command_message_id: int,
+        action_index: int = 0,
+        actor_user_id: int,
+        intent: str,
+        now: str,
+        clear_clarification: bool = False,
+        expected_clear_generation: int | None = None,
+        operation: Callable[[DatabaseConnection], tuple[str, str]],
+    ) -> tuple[bool, str]:
+        """Atomically execute a memory command business change and record its idempotency row.
+
+        When ``expected_clear_generation`` is provided, acquires a row-level exclusive lock on
+        ``user_memory_opt_in(chat_id, actor_user_id)`` inside the same transaction (via
+        ``INSERT ... ON CONFLICT DO UPDATE ... RETURNING clear_generation``) to serialize with
+        concurrent ``revoke_all_user_memories`` on both PostgreSQL and SQLite without TOCTOU.
+        """
+        with closing(self._connect()) as connection:
+            try:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO memory_command_operations(
+                        chat_id, command_message_id, action_index, actor_user_id,
+                        intent, result_status, reply_text, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, 'pending', '', %s)
+                    ON CONFLICT(chat_id, command_message_id, action_index) DO NOTHING
+                    """,
+                    (chat_id, command_message_id, action_index, actor_user_id, intent, now),
+                )
+                if cursor.rowcount == 0:
+                    existing = connection.execute(
+                        """
+                        SELECT reply_text FROM memory_command_operations
+                        WHERE chat_id=%s AND command_message_id=%s AND action_index=%s
+                        """,
+                        (chat_id, command_message_id, action_index),
+                    ).fetchone()
+                    connection.rollback()
+                    return False, str(existing[0]) if existing is not None else ""
+                if expected_clear_generation is not None:
+                    gen_row = connection.execute(
+                        """
+                        INSERT INTO user_memory_opt_in(
+                            chat_id, user_id, auto_extract_enabled, revoked_at, updated_at, clear_generation
+                        ) VALUES (%s, %s, %s, NULL, %s, 0)
+                        ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                            clear_generation=user_memory_opt_in.clear_generation
+                        RETURNING clear_generation
+                        """,
+                        (chat_id, actor_user_id, False, now),
+                    ).fetchone()
+                    current_gen = database_integer(gen_row[0]) if gen_row is not None else 0
+                    if current_gen != expected_clear_generation:
+                        cancelled_reply = "你刚刚清空了个人记忆，本次操作已取消，未保存任何内容。"
+                        _ = connection.execute(
+                            """
+                            UPDATE memory_command_operations
+                            SET result_status='cancelled_by_clear', reply_text=%s
+                            WHERE chat_id=%s AND command_message_id=%s AND action_index=%s
+                            """,
+                            (cancelled_reply, chat_id, command_message_id, action_index),
+                        )
+                        connection.commit()
+                        return True, cancelled_reply
+                result_status, reply_text = operation(connection)
+                _ = connection.execute(
+                    """
+                    UPDATE memory_command_operations
+                    SET result_status=%s, reply_text=%s
+                    WHERE chat_id=%s AND command_message_id=%s AND action_index=%s
+                    """,
+                    (result_status, reply_text, chat_id, command_message_id, action_index),
+                )
+                if clear_clarification:
+                    _ = connection.execute(
+                        "DELETE FROM memory_command_clarifications WHERE chat_id=%s AND actor_user_id=%s",
+                        (chat_id, actor_user_id),
+                    )
+                connection.commit()
+                return True, reply_text
+            except Exception:
+                connection.rollback()
+                raise
+
+    def save_memory_clarification_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        actor_user_id: int,
+        source_message_id: int,
+        pending_plan: dict[str, object],
+        candidates: list[dict[str, object]],
+        prompt_text: str,
+        created_at: str,
+        expires_at: str,
+    ) -> None:
+        _ = connection.execute(
+            """
+            INSERT INTO memory_command_clarifications(
+                chat_id, actor_user_id, source_message_id, pending_plan_json,
+                candidates_json, prompt_text, created_at, expires_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(chat_id, actor_user_id) DO UPDATE SET
+                source_message_id=excluded.source_message_id,
+                pending_plan_json=excluded.pending_plan_json,
+                candidates_json=excluded.candidates_json,
+                prompt_text=excluded.prompt_text,
+                created_at=excluded.created_at,
+                expires_at=excluded.expires_at
+            """,
+            (
+                chat_id,
+                actor_user_id,
+                source_message_id,
+                self._json_value(json.dumps(pending_plan, ensure_ascii=False)),
+                self._json_value(json.dumps(candidates, ensure_ascii=False)),
+                prompt_text,
+                created_at,
+                expires_at,
+            ),
+        )
+
+    def set_assistant_memory_enabled_tx(
+        self,
+        connection: DatabaseConnection,
+        chat_id: int,
+        user_id: int,
+        enabled: bool,
+        now: str,
+    ) -> None:
+        _ = connection.execute(
+            """
+            INSERT INTO assistant_memory_preferences(chat_id, user_id, memory_enabled, updated_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                memory_enabled=excluded.memory_enabled,
+                updated_at=excluded.updated_at
+            """,
+            (chat_id, user_id, enabled, now),
+        )
+
+    def set_member_alias_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        alias: str,
+        origin: str,
+        created_by_user_id: int,
+        source_message_id: int | None,
+        now: str,
+        sync_self_profile: bool = False,
+    ) -> tuple[GroupMemberAliasRecord, bool]:
+        cleaned = " ".join(alias.strip().split())[:64]
+        norm = normalize_alias(cleaned)
+        if not norm:
+            raise ValueError("Alias must not be empty")
+        existing_row = connection.execute(
+            """
+            SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                   created_by_user_id, source_message_id, status, version, created_at, updated_at
+            FROM group_member_aliases
+            WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (chat_id, subject_user_id, norm),
+        ).fetchone()
+        if existing_row is not None:
+            record = self._row_to_member_alias(existing_row)
+            created = False
+        else:
+            cursor = connection.execute(
+                """
+                INSERT INTO group_member_aliases(
+                    chat_id, subject_user_id, alias, normalized_alias, origin,
+                    created_by_user_id, source_message_id, status, version, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, %s)
+                RETURNING id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                          created_by_user_id, source_message_id, status, version, created_at, updated_at
+                """,
+                (
+                    chat_id, subject_user_id, cleaned, norm, origin,
+                    created_by_user_id, source_message_id, now, now,
+                ),
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            record = self._row_to_member_alias(row)
+            created = True
+        if sync_self_profile:
+            mrow = connection.execute(
+                "SELECT public_profile_json FROM group_members WHERE chat_id=%s AND user_id=%s",
+                (chat_id, subject_user_id),
+            ).fetchone()
+            profile: dict[str, str] = _json_str_dict(mrow[0]) if mrow is not None else {}
+            profile["nickname"] = cleaned
+            if mrow is None:
+                _ = connection.execute(
+                    """
+                    INSERT INTO group_members(
+                        chat_id, user_id, display_name, username,
+                        display_name_history_json, public_profile_json,
+                        first_seen_at, last_seen_at, updated_at
+                    ) VALUES (%s, %s, '', NULL, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        chat_id, subject_user_id,
+                        self._json_value("[]"),
+                        self._json_value(json.dumps(profile, ensure_ascii=False)),
+                        now, now, now,
+                    ),
+                )
+            else:
+                _ = connection.execute(
+                    "UPDATE group_members SET public_profile_json=%s, updated_at=%s WHERE chat_id=%s AND user_id=%s",
+                    (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, subject_user_id),
+                )
+        return record, created
+
+    def replace_member_alias_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        old_alias: str,
+        new_alias: str,
+        origin: str,
+        actor_user_id: int,
+        source_message_id: int | None,
+        now: str,
+    ) -> GroupMemberAliasRecord | None:
+        old_norm = normalize_alias(old_alias)
+        cleaned_new = " ".join(new_alias.strip().split())[:64]
+        new_norm = normalize_alias(cleaned_new)
+        if not old_norm or not new_norm:
+            return None
+        old_row = connection.execute(
+            """
+            SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                   created_by_user_id, source_message_id, status, version, created_at, updated_at
+            FROM group_member_aliases
+            WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (chat_id, subject_user_id, old_norm),
+        ).fetchone()
+        if old_row is None:
+            return None
+        old_record = self._row_to_member_alias(old_row)
+        if old_norm == new_norm:
+            return old_record
+        _ = connection.execute(
+            """
+            UPDATE group_member_aliases
+            SET status='superseded', updated_at=%s
+            WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+            """,
+            (now, chat_id, subject_user_id, old_norm),
+        )
+        existing_new = connection.execute(
+            """
+            SELECT id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                   created_by_user_id, source_message_id, status, version, created_at, updated_at
+            FROM group_member_aliases
+            WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s AND status='active'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (chat_id, subject_user_id, new_norm),
+        ).fetchone()
+        if existing_new is not None:
+            result = self._row_to_member_alias(existing_new)
+        else:
+            cursor = connection.execute(
+                """
+                INSERT INTO group_member_aliases(
+                    chat_id, subject_user_id, alias, normalized_alias, origin,
+                    created_by_user_id, source_message_id, status, version, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s)
+                RETURNING id, chat_id, subject_user_id, alias, normalized_alias, origin,
+                          created_by_user_id, source_message_id, status, version, created_at, updated_at
+                """,
+                (
+                    chat_id, subject_user_id, cleaned_new, new_norm, origin,
+                    actor_user_id, source_message_id, old_record.version + 1, now, now,
+                ),
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            result = self._row_to_member_alias(row)
+        if old_record.origin == "self":
+            mrow = connection.execute(
+                "SELECT public_profile_json FROM group_members WHERE chat_id=%s AND user_id=%s",
+                (chat_id, subject_user_id),
+            ).fetchone()
+            if mrow is not None:
+                profile = _json_str_dict(mrow[0])
+                if normalize_alias(profile.get("nickname", "")) == old_norm:
+                    profile["nickname"] = cleaned_new
+                    _ = connection.execute(
+                        "UPDATE group_members SET public_profile_json=%s, updated_at=%s WHERE chat_id=%s AND user_id=%s",
+                        (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, subject_user_id),
+                    )
+        return result
+
+    def revoke_member_alias_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        subject_user_id: int,
+        alias: str,
+        now: str,
+        origin: str | None = None,
+        sync_profile: bool = True,
+    ) -> int:
+        norm = normalize_alias(alias)
+        if not norm:
+            return 0
+        if origin is not None:
+            updated = max(
+                connection.execute(
+                    """
+                    UPDATE group_member_aliases
+                    SET status='revoked', updated_at=%s
+                    WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s
+                      AND origin=%s AND status='active'
+                    """,
+                    (now, chat_id, subject_user_id, norm, origin),
+                ).rowcount,
+                0,
+            )
+        else:
+            updated = max(
+                connection.execute(
+                    """
+                    UPDATE group_member_aliases
+                    SET status='revoked', updated_at=%s
+                    WHERE chat_id=%s AND subject_user_id=%s AND normalized_alias=%s
+                      AND status='active'
+                    """,
+                    (now, chat_id, subject_user_id, norm),
+                ).rowcount,
+                0,
+            )
+        if sync_profile:
+            mrow = connection.execute(
+                "SELECT public_profile_json FROM group_members WHERE chat_id=%s AND user_id=%s",
+                (chat_id, subject_user_id),
+            ).fetchone()
+            if mrow is not None:
+                profile = _json_str_dict(mrow[0])
+                if normalize_alias(profile.get("nickname", "")) == norm:
+                    _ = profile.pop("nickname", None)
+                    _ = connection.execute(
+                        "UPDATE group_members SET public_profile_json=%s, updated_at=%s WHERE chat_id=%s AND user_id=%s",
+                        (self._json_value(json.dumps(profile, ensure_ascii=False)), now, chat_id, subject_user_id),
+                    )
+                    if updated == 0:
+                        updated = 1
+        return updated
+
+    def create_memory_record_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        user_id: int | None,
+        scope: str,
+        memory_key: str,
+        content: str,
+        source_message_id: int | None,
+        source_author_id: int | None,
+        source_excerpt: str,
+        confirmation_type: str,
+        status: str,
+        now: str,
+        expires_at: str | None = None,
+    ) -> int:
+        row = connection.execute(
+            """
+            INSERT INTO long_term_memories(
+                chat_id, user_id, scope, memory_key, content,
+                source_message_id, source_author_id, source_excerpt,
+                confirmation_type, status, created_at, updated_at, expires_at, version
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+            RETURNING id
+            """,
+            (
+                chat_id, user_id, scope, memory_key[:80], content[:400],
+                source_message_id, source_author_id, source_excerpt[:300],
+                confirmation_type, status, now, now, expires_at,
+            ),
+        ).fetchone()
+        assert row is not None
+        return database_integer(row[0])
+
+    def add_subjective_note_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        author_user_id: int,
+        subject_user_id: int | None,
+        subject_label: str,
+        content: str,
+        source_message_id: int | None,
+        now: str,
+    ) -> tuple[SubjectiveNoteRecord, bool]:
+        cleaned = content.strip()[:400]
+        label = subject_label.strip()[:120]
+        if subject_user_id is not None:
+            existing = connection.execute(
+                """
+                SELECT id, chat_id, author_user_id, subject_user_id, subject_label,
+                       content, source_message_id, status, created_at, updated_at
+                FROM member_subjective_notes
+                WHERE chat_id=%s AND author_user_id=%s AND subject_user_id=%s
+                  AND content=%s AND status='active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id, author_user_id, subject_user_id, cleaned),
+            ).fetchone()
+        else:
+            existing = connection.execute(
+                """
+                SELECT id, chat_id, author_user_id, subject_user_id, subject_label,
+                       content, source_message_id, status, created_at, updated_at
+                FROM member_subjective_notes
+                WHERE chat_id=%s AND author_user_id=%s AND subject_user_id IS NULL
+                  AND subject_label=%s AND content=%s AND status='active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id, author_user_id, label, cleaned),
+            ).fetchone()
+        if existing is not None:
+            return self._row_to_subjective_note(existing), False
+        cursor = connection.execute(
+            """
+            INSERT INTO member_subjective_notes(
+                chat_id, author_user_id, subject_user_id, subject_label,
+                content, source_message_id, status, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s)
+            RETURNING id, chat_id, author_user_id, subject_user_id, subject_label,
+                      content, source_message_id, status, created_at, updated_at
+            """,
+            (
+                chat_id, author_user_id, subject_user_id, label,
+                cleaned, source_message_id, now, now,
+            ),
+        )
+        row = cursor.fetchone()
+        assert row is not None
+        return self._row_to_subjective_note(row), True
+
+    def revoke_exact_item_tx(
+        self,
+        connection: DatabaseConnection,
+        *,
+        chat_id: int,
+        kind: str,
+        item_id: int,
+        now: str,
+        user_id: int | None = None,
+        expected_version: int | None = None,
+        expected_updated_at: str | None = None,
+    ) -> bool:
+        """Revoke one exact record by ID + scope + optimistic version/timestamp inside a transaction."""
+        if kind == "long_term_user":
+            if user_id is None:
+                return False
+            if expected_version is not None:
+                return connection.execute(
+                    """
+                    UPDATE long_term_memories SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND scope='user' AND user_id=%s
+                      AND status IN ('confirmed', 'candidate') AND version=%s
+                    """,
+                    (now, item_id, chat_id, user_id, expected_version),
+                ).rowcount == 1
+            return connection.execute(
+                """
+                UPDATE long_term_memories SET status='revoked', updated_at=%s
+                WHERE id=%s AND chat_id=%s AND scope='user' AND user_id=%s
+                  AND status IN ('confirmed', 'candidate')
+                """,
+                (now, item_id, chat_id, user_id),
+            ).rowcount == 1
+        if kind == "legacy_user":
+            if user_id is None:
+                return False
+            return connection.execute(
+                "DELETE FROM assistant_user_memories WHERE id=%s AND chat_id=%s AND user_id=%s",
+                (item_id, chat_id, user_id),
+            ).rowcount == 1
+        if kind == "long_term_group":
+            if expected_version is not None:
+                return connection.execute(
+                    """
+                    UPDATE long_term_memories SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND scope='group' AND user_id IS NULL
+                      AND status IN ('confirmed', 'candidate') AND version=%s
+                    """,
+                    (now, item_id, chat_id, expected_version),
+                ).rowcount == 1
+            return connection.execute(
+                """
+                UPDATE long_term_memories SET status='revoked', updated_at=%s
+                WHERE id=%s AND chat_id=%s AND scope='group' AND user_id IS NULL
+                  AND status IN ('confirmed', 'candidate')
+                """,
+                (now, item_id, chat_id),
+            ).rowcount == 1
+        if kind == "subjective_note":
+            if user_id is None:
+                return False
+            if expected_updated_at is not None:
+                return connection.execute(
+                    """
+                    UPDATE member_subjective_notes SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND author_user_id=%s
+                      AND status='active' AND updated_at=%s
+                    """,
+                    (now, item_id, chat_id, user_id, expected_updated_at),
+                ).rowcount == 1
+            return connection.execute(
+                """
+                UPDATE member_subjective_notes SET status='revoked', updated_at=%s
+                WHERE id=%s AND chat_id=%s AND author_user_id=%s AND status='active'
+                """,
+                (now, item_id, chat_id, user_id),
+            ).rowcount == 1
+        return False
+
+    def revoke_group_memories_matching(
+        self, chat_id: int, query: str, now: str
+    ) -> int:
+        """Revoke confirmed/candidate group memories matching a natural-language description."""
+        needle = query.strip().casefold()
+        if not needle:
+            return 0
+        rows = self.query_all(
+            """
+            SELECT id, content, memory_key
+            FROM long_term_memories
+            WHERE chat_id=%s AND scope='group' AND status IN ('confirmed', 'candidate')
+            """,
+            (chat_id,),
+        )
+        matched_ids = [
+            database_integer(row["id"])
+            for row in rows
+            if needle in str(row["content"]).casefold()
+            or (row["memory_key"] and needle in str(row["memory_key"]).casefold())
+        ]
+        revoked = 0
+        with closing(self._connect()) as connection:
+            for mem_id in matched_ids:
+                cursor = connection.execute(
+                    """
+                    UPDATE long_term_memories SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND scope='group'
+                    """,
+                    (now, mem_id, chat_id),
+                )
+                revoked += max(cursor.rowcount, 0)
+            connection.commit()
+        return revoked
+
+    def get_memory_command_operation(
+        self, chat_id: int, command_message_id: int, action_index: int = 0
+    ) -> dict[str, str] | None:
+        row = self.query_one(
+            """
+            SELECT intent, result_status, reply_text
+            FROM memory_command_operations
+            WHERE chat_id=%s AND command_message_id=%s AND action_index=%s
+            """,
+            (chat_id, command_message_id, action_index),
+        )
+        if row is None:
+            return None
+        return {
+            "intent": str(row["intent"]),
+            "result_status": str(row["result_status"]),
+            "reply_text": str(row["reply_text"]),
+        }
+
+    def record_memory_command_operation(
+        self,
+        *,
+        chat_id: int,
+        command_message_id: int,
+        action_index: int,
+        actor_user_id: int,
+        intent: str,
+        result_status: str,
+        reply_text: str,
+        now: str,
+    ) -> bool:
+        """Record an executed command action idempotently; return False if already recorded."""
+        inserted = self.execute_write(
+            """
+            INSERT INTO memory_command_operations(
+                chat_id, command_message_id, action_index, actor_user_id,
+                intent, result_status, reply_text, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(chat_id, command_message_id, action_index) DO NOTHING
+            """,
+            (
+                chat_id, command_message_id, action_index, actor_user_id,
+                intent, result_status, reply_text, now,
+            ),
+        )
+        return inserted > 0
+
+    def save_memory_clarification(
+        self,
+        *,
+        chat_id: int,
+        actor_user_id: int,
+        source_message_id: int,
+        pending_plan: dict[str, object],
+        candidates: list[dict[str, object]],
+        prompt_text: str,
+        created_at: str,
+        expires_at: str,
+    ) -> None:
+        _ = self.execute_write(
+            """
+            INSERT INTO memory_command_clarifications(
+                chat_id, actor_user_id, source_message_id, pending_plan_json,
+                candidates_json, prompt_text, created_at, expires_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(chat_id, actor_user_id) DO UPDATE SET
+                source_message_id=excluded.source_message_id,
+                pending_plan_json=excluded.pending_plan_json,
+                candidates_json=excluded.candidates_json,
+                prompt_text=excluded.prompt_text,
+                created_at=excluded.created_at,
+                expires_at=excluded.expires_at
+            """,
+            (
+                chat_id,
+                actor_user_id,
+                source_message_id,
+                self._json_value(json.dumps(pending_plan, ensure_ascii=False)),
+                self._json_value(json.dumps(candidates, ensure_ascii=False)),
+                prompt_text,
+                created_at,
+                expires_at,
+            ),
+        )
+
+    def get_active_memory_clarification(
+        self, chat_id: int, actor_user_id: int, now_iso: str
+    ) -> MemoryCommandClarificationRecord | None:
+        row = self.query_one(
+            """
+            SELECT chat_id, actor_user_id, source_message_id, pending_plan_json,
+                   candidates_json, prompt_text, created_at, expires_at
+            FROM memory_command_clarifications
+            WHERE chat_id=%s AND actor_user_id=%s AND expires_at > %s
+            """,
+            (chat_id, actor_user_id, now_iso),
+        )
+        if row is None:
+            return None
+        raw_plan = _parse_json_value(row["pending_plan_json"])
+        raw_candidates = _parse_json_value(row["candidates_json"])
+        pending_plan: dict[str, object] = {}
+        if isinstance(raw_plan, dict):
+            for k, v in cast(dict[object, object], raw_plan).items():
+                pending_plan[str(k)] = v
+        candidates: list[dict[str, object]] = []
+        if isinstance(raw_candidates, list):
+            for item in cast(list[object], raw_candidates):
+                if isinstance(item, dict):
+                    candidates.append(
+                        {str(k): v for k, v in cast(dict[object, object], item).items()}
+                    )
+        return MemoryCommandClarificationRecord(
+            chat_id=database_integer(row["chat_id"]),
+            actor_user_id=database_integer(row["actor_user_id"]),
+            source_message_id=database_integer(row["source_message_id"]),
+            pending_plan=pending_plan,
+            candidates=tuple(candidates),
+            prompt_text=str(row["prompt_text"]),
+            created_at=_optional_timestamp(row["created_at"]) or "",
+            expires_at=_optional_timestamp(row["expires_at"]) or "",
+        )
+
+    def clear_memory_clarification(self, chat_id: int, actor_user_id: int) -> None:
+        _ = self.execute_write(
+            "DELETE FROM memory_command_clarifications WHERE chat_id=%s AND actor_user_id=%s",
+            (chat_id, actor_user_id),
+        )
+
+    # --- Structured long-term memories (personal + group) & opt-in ---
+
+    @staticmethod
+    def _row_to_memory(row: dict[str, object]) -> LongTermMemoryRecord:
+        uid = row["user_id"]
+        src_msg = row["source_message_id"]
+        src_author = row["source_author_id"]
+        return LongTermMemoryRecord(
+            id=database_integer(row["id"]),
+            chat_id=database_integer(row["chat_id"]),
+            user_id=database_integer(uid) if uid is not None else None,
+            scope=str(row["scope"]),
+            memory_key=str(row["memory_key"] or ""),
+            content=str(row["content"]),
+            source_message_id=database_integer(src_msg) if src_msg is not None else None,
+            source_author_id=database_integer(src_author) if src_author is not None else None,
+            source_excerpt=str(row["source_excerpt"] or ""),
+            confirmation_type=str(row["confirmation_type"]),
+            status=str(row["status"]),
+            created_at=_optional_timestamp(row["created_at"]) or "",
+            updated_at=_optional_timestamp(row["updated_at"]) or "",
+            expires_at=_optional_timestamp(row["expires_at"]),
+            version=database_integer(row["version"]),
+        )
+
+    def get_user_memory_opt_in(self, chat_id: int, user_id: int) -> UserMemoryOptInRecord | None:
+        row = self.query_one(
+            """
+            SELECT chat_id, user_id, auto_extract_enabled, revoked_at, updated_at
+            FROM user_memory_opt_in
+            WHERE chat_id=%s AND user_id=%s
+            """,
+            (chat_id, user_id),
+        )
+        if row is None:
+            return None
+        return UserMemoryOptInRecord(
+            chat_id=database_integer(row["chat_id"]),
+            user_id=database_integer(row["user_id"]),
+            auto_extract_enabled=bool(row["auto_extract_enabled"]),
+            revoked_at=_optional_timestamp(row["revoked_at"]),
+            updated_at=_optional_timestamp(row["updated_at"]) or "",
+        )
+
+    def set_user_auto_extract(
+        self, chat_id: int, user_id: int, enabled: bool, now: str
+    ) -> None:
+        revoked_at = None if enabled else now
+        with closing(self._connect()) as connection:
+            _ = connection.execute(
+                """
+                INSERT INTO user_memory_opt_in(chat_id, user_id, auto_extract_enabled, revoked_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    auto_extract_enabled=excluded.auto_extract_enabled,
+                    revoked_at=CASE WHEN excluded.auto_extract_enabled THEN user_memory_opt_in.revoked_at ELSE excluded.revoked_at END,
+                    updated_at=excluded.updated_at
+                """,
+                (chat_id, user_id, enabled, revoked_at, now),
+            )
+            if not enabled:
+                _ = connection.execute(
+                    """
+                    UPDATE long_term_memories SET status='revoked', updated_at=%s
+                    WHERE chat_id=%s AND user_id=%s AND scope='user' AND status='candidate'
+                    """,
+                    (now, chat_id, user_id),
+                )
+            connection.commit()
+
+    def create_memory_record(
+        self,
+        *,
+        chat_id: int,
+        user_id: int | None,
+        scope: str,
+        memory_key: str,
+        content: str,
+        source_message_id: int | None,
+        source_author_id: int | None,
+        source_excerpt: str,
+        confirmation_type: str,
+        status: str,
+        now: str,
+        expires_at: str | None = None,
+        version: int = 1,
+    ) -> int:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                INSERT INTO long_term_memories(
+                    chat_id, user_id, scope, memory_key, content,
+                    source_message_id, source_author_id, source_excerpt,
+                    confirmation_type, status, created_at, updated_at, expires_at, version
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    chat_id, user_id, scope, memory_key[:120], content[:400],
+                    source_message_id, source_author_id, source_excerpt[:240],
+                    confirmation_type, status, now, now, expires_at, version,
+                ),
+            ).fetchone()
+            connection.commit()
+            if row is None:
+                raise RuntimeError("Inserted long_term_memories row did not return id")
+            return database_integer(row[0])
+
+    def confirm_memory_record(
+        self,
+        memory_id: int,
+        chat_id: int,
+        confirmation_type: str,
+        now: str,
+        *,
+        user_id: int | None = None,
+    ) -> bool:
+        if user_id is not None:
+            return self.execute_write(
+                """
+                UPDATE long_term_memories
+                SET status='confirmed', confirmation_type=%s, updated_at=%s
+                WHERE id=%s AND chat_id=%s AND scope='user' AND user_id=%s AND status='candidate'
+                """,
+                (confirmation_type, now, memory_id, chat_id, user_id),
+            ) == 1
+        return self.execute_write(
+            """
+            UPDATE long_term_memories
+            SET status='confirmed', confirmation_type=%s, updated_at=%s
+            WHERE id=%s AND chat_id=%s AND scope='group' AND user_id IS NULL AND status='candidate'
+            """,
+            (confirmation_type, now, memory_id, chat_id),
+        ) == 1
+
+    def revoke_memory_record(
+        self,
+        memory_id: int,
+        chat_id: int,
+        now: str,
+        *,
+        user_id: int | None = None,
+    ) -> bool:
+        if user_id is not None:
+            return self.execute_write(
+                """
+                UPDATE long_term_memories SET status='revoked', updated_at=%s
+                WHERE id=%s AND chat_id=%s AND scope='user' AND user_id=%s
+                  AND status IN ('candidate', 'confirmed')
+                """,
+                (now, memory_id, chat_id, user_id),
+            ) == 1
+        return self.execute_write(
+            """
+            UPDATE long_term_memories SET status='revoked', updated_at=%s
+            WHERE id=%s AND chat_id=%s AND scope='group' AND user_id IS NULL
+              AND status IN ('candidate', 'confirmed')
+            """,
+            (now, memory_id, chat_id),
+        ) == 1
+
+    def supersede_user_memory(
+        self,
+        memory_id: int,
+        chat_id: int,
+        user_id: int,
+        new_content: str,
+        now: str,
+    ) -> int | None:
+        """Replace a user's own memory with a newer version while preserving audit trail."""
+        existing_row = self.query_one(
+            """
+            SELECT id, chat_id, user_id, scope, memory_key, content,
+                   source_message_id, source_author_id, source_excerpt,
+                   confirmation_type, status, created_at, updated_at, expires_at, version
+            FROM long_term_memories
+            WHERE id=%s AND chat_id=%s AND user_id=%s AND scope='user'
+              AND status IN ('candidate', 'confirmed')
+            """,
+            (memory_id, chat_id, user_id),
+        )
+        if existing_row is None:
+            return None
+        old = self._row_to_memory(existing_row)
+        with closing(self._connect()) as connection:
+            _ = connection.execute(
+                "UPDATE long_term_memories SET status='superseded', updated_at=%s WHERE id=%s",
+                (now, old.id),
+            )
+            row = connection.execute(
+                """
+                INSERT INTO long_term_memories(
+                    chat_id, user_id, scope, memory_key, content,
+                    source_message_id, source_author_id, source_excerpt,
+                    confirmation_type, status, created_at, updated_at, expires_at, version
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'explicit_user', 'confirmed', %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    chat_id, user_id, old.scope, old.memory_key, new_content[:400],
+                    old.source_message_id, user_id, old.source_excerpt,
+                    now, now, old.expires_at, old.version + 1,
+                ),
+            ).fetchone()
+            connection.commit()
+            return database_integer(row[0]) if row is not None else None
+
+    def revoke_all_user_memories(self, chat_id: int, user_id: int, now: str) -> int:
+        """Revoke all user memories/notes/candidates and advance monotonic clear_generation fence."""
+        with closing(self._connect()) as connection:
+            # Acquire row-level exclusive lock on (chat_id, user_id) FIRST to serialize with
+            # in-flight MemoryCommandService commits on PostgreSQL & SQLite.
+            _ = connection.execute(
+                """
+                INSERT INTO user_memory_opt_in(
+                    chat_id, user_id, auto_extract_enabled, revoked_at, updated_at, clear_generation
+                ) VALUES (%s, %s, %s, %s, %s, 1)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    revoked_at=excluded.revoked_at,
+                    updated_at=excluded.updated_at,
+                    clear_generation=user_memory_opt_in.clear_generation + 1
+                """,
+                (chat_id, user_id, False, now, now),
+            )
+            legacy_deleted = connection.execute(
+                "DELETE FROM assistant_user_memories WHERE chat_id=%s AND user_id=%s",
+                (chat_id, user_id),
+            ).rowcount
+            structured_revoked = connection.execute(
+                """
+                UPDATE long_term_memories SET status='revoked', updated_at=%s
+                WHERE chat_id=%s AND user_id=%s AND scope='user'
+                  AND status IN ('candidate', 'confirmed')
+                """,
+                (now, chat_id, user_id),
+            ).rowcount
+            notes_revoked = connection.execute(
+                """
+                UPDATE member_subjective_notes SET status='revoked', updated_at=%s
+                WHERE chat_id=%s AND author_user_id=%s AND status='active'
+                """,
+                (now, chat_id, user_id),
+            ).rowcount
+            _ = connection.execute(
+                "DELETE FROM memory_command_clarifications WHERE chat_id=%s AND actor_user_id=%s",
+                (chat_id, user_id),
+            )
+            connection.commit()
+        return max(int(legacy_deleted), 0) + max(int(structured_revoked), 0) + max(int(notes_revoked), 0)
+
+    def list_memories(
+        self,
+        chat_id: int,
+        *,
+        scope: str,
+        user_id: int | None = None,
+        status: str = "confirmed",
+        now_iso: str | None = None,
+        limit: int = 50,
+    ) -> list[LongTermMemoryRecord]:
+        if user_id is not None and now_iso is not None:
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope=%s AND user_id=%s AND status=%s
+                  AND (expires_at IS NULL OR expires_at > %s)
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, scope, user_id, status, now_iso, limit),
+            )
+        elif user_id is not None:
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope=%s AND user_id=%s AND status=%s
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, scope, user_id, status, limit),
+            )
+        elif now_iso is not None:
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope=%s AND status=%s
+                  AND (expires_at IS NULL OR expires_at > %s)
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, scope, status, now_iso, limit),
+            )
+        else:
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope=%s AND status=%s
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, scope, status, limit),
+            )
+        return [self._row_to_memory(row) for row in rows]
+
+    def search_memories(
+        self,
+        chat_id: int,
+        terms: set[str],
+        *,
+        scope: str,
+        user_id: int | None = None,
+        now_iso: str,
+        limit: int = 8,
+    ) -> list[LongTermMemoryRecord]:
+        records = self.list_memories(
+            chat_id, scope=scope, user_id=user_id, status="confirmed", now_iso=now_iso, limit=100
+        )
+        if not terms:
+            return records[:limit]
+        scored: list[tuple[int, str, int, LongTermMemoryRecord]] = []
+        for rec in records:
+            haystack = f"{rec.memory_key} {rec.content}".casefold()
+            score = sum(
+                min(haystack.count(term), 3) * (3 if len(term) >= 3 else 1)
+                for term in terms
+                if term in haystack
+            )
+            if score > 0:
+                scored.append((score, rec.updated_at, rec.id, rec))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [item[3] for item in scored[:limit]]
+
+    def get_extraction_cursor(self, chat_id: int) -> ExtractionCursorRecord | None:
+        row = self.query_one(
+            """
+            SELECT chat_id, last_sent_at, last_message_id, updated_at
+            FROM memory_extraction_cursors WHERE chat_id=%s
+            """,
+            (chat_id,),
+        )
+        if row is None:
+            return None
+        return ExtractionCursorRecord(
+            chat_id=database_integer(row["chat_id"]),
+            last_sent_at=_optional_timestamp(row["last_sent_at"]) or "",
+            last_message_id=database_integer(row["last_message_id"]),
+            updated_at=_optional_timestamp(row["updated_at"]) or "",
+        )
+
+    def advance_extraction_cursor(
+        self, chat_id: int, last_sent_at: str, last_message_id: int, now: str
+    ) -> None:
+        with closing(self._connect()) as connection:
+            _ = connection.execute(
+                """
+                INSERT INTO memory_extraction_cursors(chat_id, last_sent_at, last_message_id, updated_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    last_sent_at=excluded.last_sent_at,
+                    last_message_id=excluded.last_message_id,
+                    updated_at=excluded.updated_at
+                """,
+                (chat_id, last_sent_at, last_message_id, now),
             )
             connection.commit()
 
@@ -1716,6 +4275,7 @@ CREATE TABLE IF NOT EXISTS moderation_events (
     review_message_id BIGINT,
     reviewed_by_user_id BIGINT,
     reviewed_at TIMESTAMPTZ,
+    content_version INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     UNIQUE(chat_id, message_id)
@@ -1828,6 +4388,128 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_message_deletions_due
     ON scheduled_message_deletions(due_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_updates_processed_at
     ON webhook_updates(status, processed_at);
+CREATE TABLE IF NOT EXISTS group_messages (
+    chat_id BIGINT NOT NULL,
+    message_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    username TEXT,
+    is_bot BOOLEAN NOT NULL DEFAULT FALSE,
+    text TEXT NOT NULL,
+    reply_to_message_id BIGINT,
+    sent_at TIMESTAMPTZ NOT NULL,
+    edited_at TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_chat_sent_msg
+    ON group_messages(chat_id, sent_at, message_id);
+CREATE TABLE IF NOT EXISTS group_members (
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    username TEXT,
+    display_name_history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    public_profile_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    first_seen_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_chat_username
+    ON group_members(chat_id, username);
+CREATE TABLE IF NOT EXISTS long_term_memories (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT,
+    scope TEXT NOT NULL,
+    memory_key TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    source_message_id BIGINT,
+    source_author_id BIGINT,
+    source_excerpt TEXT NOT NULL DEFAULT '',
+    confirmation_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_long_term_memories_scope
+    ON long_term_memories(chat_id, scope, status, user_id);
+CREATE TABLE IF NOT EXISTS user_memory_opt_in (
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    auto_extract_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    revoked_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL,
+    clear_generation BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, user_id)
+);
+ALTER TABLE user_memory_opt_in
+    ADD COLUMN IF NOT EXISTS clear_generation BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS memory_extraction_cursors (
+    chat_id BIGINT PRIMARY KEY,
+    last_sent_at TIMESTAMPTZ NOT NULL,
+    last_message_id BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_member_aliases (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    subject_user_id BIGINT NOT NULL,
+    alias TEXT NOT NULL,
+    normalized_alias TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_by_user_id BIGINT NOT NULL,
+    source_message_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_group_member_aliases_lookup
+    ON group_member_aliases(chat_id, status, normalized_alias);
+CREATE INDEX IF NOT EXISTS idx_group_member_aliases_subject
+    ON group_member_aliases(chat_id, subject_user_id, status);
+CREATE TABLE IF NOT EXISTS member_subjective_notes (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    author_user_id BIGINT NOT NULL,
+    subject_user_id BIGINT,
+    subject_label TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    source_message_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_member_subjective_notes_author
+    ON member_subjective_notes(chat_id, author_user_id, subject_user_id, status);
+CREATE TABLE IF NOT EXISTS memory_command_operations (
+    chat_id BIGINT NOT NULL,
+    command_message_id BIGINT NOT NULL,
+    action_index INTEGER NOT NULL DEFAULT 0,
+    actor_user_id BIGINT NOT NULL,
+    intent TEXT NOT NULL,
+    result_status TEXT NOT NULL,
+    reply_text TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(chat_id, command_message_id, action_index)
+);
+CREATE TABLE IF NOT EXISTS memory_command_clarifications (
+    chat_id BIGINT NOT NULL,
+    actor_user_id BIGINT NOT NULL,
+    source_message_id BIGINT NOT NULL,
+    pending_plan_json TEXT NOT NULL,
+    candidates_json TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(chat_id, actor_user_id)
+);
 """
 
 
@@ -1880,6 +4562,7 @@ class PostgresAuditRepository(AuditRepository):
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS review_message_id BIGINT",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS reviewed_by_user_id BIGINT",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ",
+                "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS content_version INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_remaining_seconds INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_ban_until TIMESTAMPTZ",
                 "ALTER TABLE scheduled_message_deletions ADD COLUMN IF NOT EXISTS verification_user_id BIGINT",

@@ -10,9 +10,11 @@ import uvicorn
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 
+from .ai_models import build_chat_model_bundle, build_moderation_model_bundle
 from .audit_api import create_app
 from .bot_commands import register_bot_commands
 from .config import Settings
+from .context_builder import ContextBuilder
 from .gateway import AiogramGateway
 from .handlers import build_dispatcher
 from .llm import (
@@ -26,8 +28,11 @@ from .llm import (
     RuleBasedModerationClient,
 )
 from .join_guard import JoinGuardPolicy
+from .memory_agent import MemoryExtractionService
 from .onboarding import OnboardingService
-from .repository import PostgresAuditRepository
+from .pydantic_chat import PydanticGroupReplyClient
+from .pydantic_moderation import PydanticModerationClient
+from .repository import AuditRepository, PostgresAuditRepository
 from .service import ModerationService
 from .webhook import build_webhook_app
 from .workers import verification_expiry_worker
@@ -64,6 +69,9 @@ def configure_logging(log_level: str) -> None:
 def build_moderation_client(settings: Settings) -> ModerationClient:
     if settings.llm_mode == "rule_based":
         return RuleBasedModerationClient()
+    if settings.moderation_backend == "pydantic_ai":
+        bundle = build_moderation_model_bundle(settings)
+        return PydanticModerationClient(bundle, total_budget_seconds=45.0)
     if settings.llm_mode == "openai_compatible":
         if not (settings.llm_api_base_url and settings.llm_api_key and settings.llm_model):
             raise RuntimeError("LLM_API_BASE_URL, LLM_API_KEY and LLM_MODEL are required")
@@ -91,10 +99,39 @@ def build_moderation_client(settings: Settings) -> ModerationClient:
     raise RuntimeError(f"Unsupported LLM_MODE: {settings.llm_mode}")
 
 
-def build_group_reply_client(settings: Settings) -> GroupReplyClient | None:
+def build_group_reply_client(
+    settings: Settings,
+    repository: AuditRepository | None = None,
+) -> GroupReplyClient | None:
     """Build the optional conversational client without enabling general chat listening."""
     if not settings.bot_reply_enabled:
         return None
+    if settings.chat_backend == "pydantic_ai":
+        if repository is None:
+            raise RuntimeError("AuditRepository is required when CHAT_BACKEND=pydantic_ai")
+        bundle = build_chat_model_bundle(settings)
+        context_builder = ContextBuilder(
+            repository,
+            retention_hours=settings.group_message_retention_hours,
+            priority_minutes=settings.group_context_priority_minutes,
+            max_messages=settings.group_context_max_messages,
+            max_chars=settings.group_context_max_chars,
+            max_chain_depth=settings.group_reply_chain_max_depth,
+            timezone_name=settings.group_timezone,
+            group_context_enabled=settings.group_context_enabled,
+        )
+        return PydanticGroupReplyClient(
+            bundle,
+            repository,
+            context_builder,
+            total_budget_seconds=settings.chat_total_budget_seconds,
+            request_limit=settings.chat_request_limit,
+            tool_calls_limit=settings.chat_tool_calls_limit,
+            retention_hours=settings.group_message_retention_hours,
+            timezone_name=settings.group_timezone,
+            max_chain_depth=settings.group_reply_chain_max_depth,
+            group_context_enabled=settings.group_context_enabled,
+        )
     if settings.llm_mode == "gemini":
         if not (settings.gemini_api_base_url and settings.gemini_api_key and settings.gemini_model):
             # The moderation builder reports the startup configuration error.
@@ -161,6 +198,9 @@ async def run_bot(settings: Settings) -> None:
     repository = build_runtime_repository(settings)
     repository.initialize()
     bot = build_bot(settings.telegram_bot_token)
+    moderation_client: ModerationClient | None = None
+    group_reply_client: GroupReplyClient | None = None
+    memory_extractor: MemoryExtractionService | None = None
     try:
         bot_identity = await bot.get_me()
         gateway = AiogramGateway(
@@ -168,10 +208,11 @@ async def run_bot(settings: Settings) -> None:
             repository,
             show_secondary_verification_username=settings.secondary_verification_show_username,
         )
+        moderation_client = build_moderation_client(settings)
         service = ModerationService(
             repository=repository,
             gateway=gateway,
-            llm=build_moderation_client(settings),
+            llm=moderation_client,
             review_threshold=settings.review_threshold,
         )
         onboarding = OnboardingService(
@@ -197,6 +238,14 @@ async def run_bot(settings: Settings) -> None:
         )
         _ = await onboarding.resume_pending_direct_join_challenges(settings.allowed_group_ids)
         _ = await onboarding.resume_undelivered_group_challenges(settings.allowed_group_ids)
+        group_reply_client = build_group_reply_client(settings, repository=repository)
+        if settings.memory_extraction_enabled and isinstance(group_reply_client, PydanticGroupReplyClient):
+            memory_extractor = MemoryExtractionService(
+                group_reply_client.bundle,
+                repository,
+                retention_hours=settings.group_message_retention_hours,
+                timezone_name=settings.group_timezone,
+            )
         dispatcher = build_dispatcher(
             bot,
             service,
@@ -205,21 +254,30 @@ async def run_bot(settings: Settings) -> None:
             settings.admin_user_ids,
             settings.audit_web_app_url,
             settings.dmit_knowledge_group_ids,
-            group_reply_client=build_group_reply_client(settings),
+            group_reply_client=group_reply_client,
             bot_user_id=bot_identity.id,
             bot_username=bot_identity.username,
         )
         logger.info(
-            "bot.starting allowed_group_count=%s llm_mode=%s transport=%s group_reply_enabled=%s",
+            "bot.starting allowed_group_count=%s llm_mode=%s chat_backend=%s moderation_backend=%s transport=%s group_reply_enabled=%s",
             len(settings.allowed_group_ids),
             settings.llm_mode,
+            settings.chat_backend,
+            settings.moderation_backend,
             settings.telegram_transport,
-            settings.bot_reply_enabled and settings.llm_mode in {"kimi_coding", "gemini"},
+            group_reply_client is not None,
         )
         if settings.telegram_transport == "webhook":
             server = uvicorn.Server(
                 uvicorn.Config(
-                    build_webhook_app(settings, bot, dispatcher, repository, onboarding),
+                    build_webhook_app(
+                        settings,
+                        bot,
+                        dispatcher,
+                        repository,
+                        onboarding,
+                        memory_extractor=memory_extractor,
+                    ),
                     host=settings.bot_api_host,
                     port=settings.bot_api_port,
                     access_log=True,
@@ -229,7 +287,12 @@ async def run_bot(settings: Settings) -> None:
             return
         await register_bot_commands(bot, settings.allowed_group_ids)
         expiry_task = asyncio.create_task(verification_expiry_worker(
-            onboarding, gateway, allowed_group_ids=settings.allowed_group_ids
+            onboarding,
+            gateway,
+            allowed_group_ids=settings.allowed_group_ids,
+            group_message_retention_hours=settings.group_message_retention_hours,
+            memory_extractor=memory_extractor,
+            memory_extraction_interval_seconds=settings.memory_extraction_interval_seconds,
         ))
         try:
             await _start_polling(dispatcher, bot)
@@ -238,6 +301,10 @@ async def run_bot(settings: Settings) -> None:
             with suppress(asyncio.CancelledError):
                 await expiry_task
     finally:
+        if isinstance(group_reply_client, PydanticGroupReplyClient):
+            await group_reply_client.aclose()
+        if isinstance(moderation_client, PydanticModerationClient):
+            await moderation_client.aclose()
         await bot.session.close()
 
 

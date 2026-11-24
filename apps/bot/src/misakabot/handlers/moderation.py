@@ -40,7 +40,9 @@ def build_moderation_router(
             return
 
         now = datetime.now(timezone.utc).isoformat()
-        target = service.repository.claim_moderation_review(event_id, chat_id, now)
+        target = service.repository.claim_moderation_review(
+            event_id, chat_id, now, review_message_id=callback.message.message_id
+        )
         if target is None:
             _ = await callback.answer("该审核已处理或不再待审核。", show_alert=True)
             return
@@ -50,7 +52,9 @@ def build_moderation_router(
             try:
                 await service.gateway.ban_member(chat_id, target.user_id)
             except Exception:
-                service.repository.reopen_moderation_review(event_id, chat_id, now)
+                service.repository.reopen_moderation_review(
+                    event_id, chat_id, now, expected_version=target.content_version
+                )
                 logger.exception(
                     "moderation.review_ban_failed event_id=%s chat_id=%s target_user_id=%s",
                     event_id, chat_id, target.user_id,
@@ -90,10 +94,19 @@ def build_moderation_router(
                     event_id, chat_id, target.message_id,
                 )
             service.repository.block_user(target.user_id, "管理员确认广告", now)
-            _ = service.repository.complete_moderation_review(
+            _ = service.repository.invalidate_group_message(chat_id, target.message_id, "invalidated", now)
+            completed = service.repository.complete_moderation_review(
                 event_id, chat_id, callback.from_user.id,
                 Action.PERMANENT_BAN, ReviewStatus.CONFIRMED, now,
+                expected_version=target.content_version,
             )
+            if not completed:
+                logger.warning(
+                    "moderation.review_version_superseded event_id=%s chat_id=%s version=%s decision=ban",
+                    event_id, chat_id, target.content_version,
+                )
+                _ = await callback.answer("消息已更新为新版本，旧卡裁决未覆盖新版本状态。", show_alert=True)
+                return
             replacement = "🚫 管理员已确认广告，账号已封禁。"
             callback_text = (
                 "已封禁并移除原消息。"
@@ -101,10 +114,18 @@ def build_moderation_router(
                 else "已封禁；原消息已不存在或无法删除。"
             )
         else:
-            _ = service.repository.complete_moderation_review(
+            completed = service.repository.complete_moderation_review(
                 event_id, chat_id, callback.from_user.id,
                 Action.ALLOW, ReviewStatus.FALSE_POSITIVE, now,
+                expected_version=target.content_version,
             )
+            if not completed:
+                logger.warning(
+                    "moderation.review_version_superseded event_id=%s chat_id=%s version=%s decision=allow",
+                    event_id, chat_id, target.content_version,
+                )
+                _ = await callback.answer("消息已更新为新版本，请以最新审核卡为准。", show_alert=True)
+                return
             replacement = "✅ 管理员已放行。"
             callback_text = "已放行，提示将在 1 分钟后删除。"
 

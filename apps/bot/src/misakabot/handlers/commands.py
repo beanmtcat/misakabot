@@ -21,7 +21,7 @@ logger.addHandler(logging.NullHandler())
 
 
 SINGAPORE_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Singapore")
-MANAGEMENT_COMMANDS = frozenset({"audit", "unban", "join_guard", "memory"})
+MANAGEMENT_COMMANDS = frozenset({"audit", "unban", "join_guard", "memory", "group_memory", "summary"})
 
 
 def is_management_command(message: Message, bot_username: str | None) -> bool:
@@ -234,5 +234,70 @@ def build_command_router(
         _ = await callback.answer("已解除封禁。")
 
     _ = router.callback_query.register(unban_member_button, F.data.startswith("admin_unban:"))
+
+    async def my_memory_command(message: Message) -> None:
+        if (
+            message.from_user is None
+            or message.from_user.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id not in allowed_group_ids
+        ):
+            return
+        raw_args = ((message.text or "").split(maxsplit=1)[1:] or [""])[0]
+        await replies.handle_personal_memory_command(message, raw_args)
+
+    _ = router.message.register(my_memory_command, Command("my_memory"))
+
+    async def group_memory_command(message: Message) -> None:
+        if (
+            message.from_user is None
+            or message.from_user.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id not in allowed_group_ids
+        ):
+            return
+        if not await is_authorized_admin(message.chat.id, message.from_user.id):
+            raise SkipHandler()
+        raw_args = ((message.text or "").split(maxsplit=1)[1:] or [""])[0]
+        await replies.handle_group_memory_command(message, raw_args)
+
+    _ = router.message.register(group_memory_command, Command("group_memory"))
+
+    async def group_memory_callback(callback: CallbackQuery) -> None:
+        if callback.message is None or not callback.data:
+            return
+        chat_id = callback.message.chat.id
+        if chat_id not in allowed_group_ids or not await is_authorized_admin(chat_id, callback.from_user.id):
+            _ = await callback.answer("仅本群管理员可确认群体记忆。", show_alert=True)
+            return
+        parts = callback.data.split(":", 2)
+        if len(parts) != 3 or parts[1] not in {"confirm", "reject"} or not parts[2].isdigit():
+            _ = await callback.answer("群体记忆操作无效。", show_alert=True)
+            return
+        mem_id = int(parts[2])
+        now = datetime.now(timezone.utc).isoformat()
+        if parts[1] == "confirm":
+            ok = onboarding.repository.confirm_memory_record(mem_id, chat_id, "admin_confirmed", now)
+            _ = await callback.answer("已确认入库。" if ok else "该候选已处理或不存在。")
+        else:
+            ok = onboarding.repository.revoke_memory_record(mem_id, chat_id, now)
+            _ = await callback.answer("已拒绝该候选。" if ok else "该候选已处理或不存在。")
+
+    _ = router.callback_query.register(group_memory_callback, F.data.startswith("gmem:"))
+
+    async def summary_command(message: Message) -> None:
+        if (
+            message.from_user is None
+            or message.from_user.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id not in allowed_group_ids
+        ):
+            return
+        if not await is_authorized_admin(message.chat.id, message.from_user.id):
+            raise SkipHandler()
+        date_arg = ((message.text or "").split(maxsplit=1)[1:] or [""])[0]
+        await replies.handle_day_summary_command(message, date_arg)
+
+    _ = router.message.register(summary_command, Command("summary"))
 
     return router

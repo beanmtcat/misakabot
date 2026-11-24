@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .llm import GEMINI_API_BASE_URL, GEMINI_REASONING_EFFORTS, KIMI_REASONING_EFFORTS
+
+CHAT_BACKENDS = frozenset({"legacy", "pydantic_ai"})
+MODERATION_BACKENDS = frozenset({"legacy", "pydantic_ai"})
+CHAT_PROVIDERS = frozenset({"", "gemini", "gemini_openai", "kimi_coding", "openai_compatible"})
+CHAT_OUTPUT_MODES = frozenset({"auto", "native", "tool", "prompted"})
 
 
 def _csv_ints(value: str) -> frozenset[int]:
@@ -41,6 +47,24 @@ class Settings:
     gemini_api_key: str = ""
     gemini_model: str = ""
     gemini_reasoning_effort: str = ""
+    chat_backend: str = "legacy"
+    chat_llm_provider: str = ""
+    chat_llm_model: str = ""
+    chat_reasoning_effort: str = ""
+    chat_output_mode: str = "auto"
+    chat_total_budget_seconds: float = 35.0
+    chat_request_limit: int = 4
+    chat_tool_calls_limit: int = 6
+    group_context_enabled: bool = True
+    group_message_retention_hours: int = 24
+    group_context_priority_minutes: int = 30
+    group_context_max_messages: int = 40
+    group_context_max_chars: int = 16000
+    group_reply_chain_max_depth: int = 8
+    group_timezone: str = "Asia/Shanghai"
+    memory_extraction_enabled: bool = False
+    memory_extraction_interval_seconds: int = 300
+    moderation_backend: str = "legacy"
     verification_ttl_minutes: int = 5
     secondary_verification_ttl_minutes: int = 2
     secondary_verification_ban_hours: int = 1
@@ -62,9 +86,32 @@ class Settings:
         for name, value, allowed in (
             ("KIMI_REASONING_EFFORT", self.kimi_reasoning_effort, KIMI_REASONING_EFFORTS),
             ("GEMINI_REASONING_EFFORT", self.gemini_reasoning_effort, GEMINI_REASONING_EFFORTS),
+            ("CHAT_BACKEND", self.chat_backend, CHAT_BACKENDS),
+            ("MODERATION_BACKEND", self.moderation_backend, MODERATION_BACKENDS),
+            ("CHAT_LLM_PROVIDER", self.chat_llm_provider, CHAT_PROVIDERS),
+            ("CHAT_OUTPUT_MODE", self.chat_output_mode, CHAT_OUTPUT_MODES),
         ):
             if value and value not in allowed:
                 raise ValueError(f"{name} must be empty or one of: {', '.join(sorted(allowed))}")
+        if self.chat_reasoning_effort and self.chat_reasoning_effort not in (
+            GEMINI_REASONING_EFFORTS | KIMI_REASONING_EFFORTS
+        ):
+            allowed_efforts = ", ".join(sorted(GEMINI_REASONING_EFFORTS | KIMI_REASONING_EFFORTS))
+            raise ValueError(f"CHAT_REASONING_EFFORT must be empty or one of: {allowed_efforts}")
+        if self.chat_total_budget_seconds <= 0:
+            raise ValueError("CHAT_TOTAL_BUDGET_SECONDS must be positive")
+        if self.chat_request_limit < 1 or self.chat_tool_calls_limit < 0:
+            raise ValueError("CHAT_REQUEST_LIMIT must be >= 1 and CHAT_TOOL_CALLS_LIMIT >= 0")
+        if self.group_message_retention_hours < 1 or self.group_context_priority_minutes < 1:
+            raise ValueError("Group context retention/priority windows must be >= 1")
+        if self.group_context_max_messages < 1 or self.group_context_max_chars < 500:
+            raise ValueError("Group context limits must be positive (max_chars >= 500)")
+        if self.group_reply_chain_max_depth < 1:
+            raise ValueError("GROUP_REPLY_CHAIN_MAX_DEPTH must be >= 1")
+        try:
+            _ = ZoneInfo(self.group_timezone)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError(f"Invalid GROUP_TIMEZONE: {self.group_timezone}") from error
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -110,6 +157,24 @@ class Settings:
             gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
             gemini_model=os.environ.get("GEMINI_MODEL", ""),
             gemini_reasoning_effort=os.environ.get("GEMINI_REASONING_EFFORT", "").strip().lower(),
+            chat_backend=os.environ.get("CHAT_BACKEND", "legacy").strip().lower() or "legacy",
+            chat_llm_provider=os.environ.get("CHAT_LLM_PROVIDER", "").strip().lower(),
+            chat_llm_model=os.environ.get("CHAT_LLM_MODEL", "").strip(),
+            chat_reasoning_effort=os.environ.get("CHAT_REASONING_EFFORT", "").strip().lower(),
+            chat_output_mode=os.environ.get("CHAT_OUTPUT_MODE", "auto").strip().lower() or "auto",
+            chat_total_budget_seconds=float(os.environ.get("CHAT_TOTAL_BUDGET_SECONDS", "35.0")),
+            chat_request_limit=int(os.environ.get("CHAT_REQUEST_LIMIT", "4")),
+            chat_tool_calls_limit=int(os.environ.get("CHAT_TOOL_CALLS_LIMIT", "6")),
+            group_context_enabled=os.environ.get("GROUP_CONTEXT_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
+            group_message_retention_hours=int(os.environ.get("GROUP_MESSAGE_RETENTION_HOURS", "24")),
+            group_context_priority_minutes=int(os.environ.get("GROUP_CONTEXT_PRIORITY_MINUTES", "30")),
+            group_context_max_messages=int(os.environ.get("GROUP_CONTEXT_MAX_MESSAGES", "40")),
+            group_context_max_chars=int(os.environ.get("GROUP_CONTEXT_MAX_CHARS", "16000")),
+            group_reply_chain_max_depth=int(os.environ.get("GROUP_REPLY_CHAIN_MAX_DEPTH", "8")),
+            group_timezone=os.environ.get("GROUP_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
+            memory_extraction_enabled=os.environ.get("MEMORY_EXTRACTION_ENABLED", "false").lower() in {"1", "true", "yes", "on"},
+            memory_extraction_interval_seconds=int(os.environ.get("MEMORY_EXTRACTION_INTERVAL_SECONDS", "300")),
+            moderation_backend=os.environ.get("MODERATION_BACKEND", "legacy").strip().lower() or "legacy",
             verification_ttl_minutes=int(os.environ.get("JOIN_VERIFICATION_TTL_MINUTES", "5")),
             secondary_verification_ttl_minutes=int(
                 os.environ.get("SECONDARY_VERIFICATION_TTL_MINUTES", "2")

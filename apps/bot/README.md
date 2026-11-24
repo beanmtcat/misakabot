@@ -215,6 +215,45 @@ GEMINI_REASONING_EFFORT: ${GEMINI_REASONING_EFFORT:-}
 
 审核模型调用失败（例如连接失败、超时或返回无效结果）时静默放行：保留原消息、不发送广告提示或管理员复核卡，也不禁言/封禁。后台仍记录调用失败日志，审计事件保存为“已放行、无需复核”，不伪造模型裁决。首次发言与后续疑似广告消息均采用此策略；模型成功返回广告裁决时仍按正常复核流程处理。
 
+### Pydantic AI 群聊 Agent、24 小时上下文与分级记忆
+
+群聊回复支持通过 `CHAT_BACKEND=pydantic_ai` 切换至基于 **Pydantic AI**（`pydantic-ai-slim[google,openai]`）的 Agent 后端；需要回滚时将 `CHAT_BACKEND=legacy` 即可恢复原有直连实现。审核后端由 `MODERATION_BACKEND=legacy|pydantic_ai` 独立控制，审核 Agent 不暴露任何聊天工具或记忆。
+
+主要环境变量（默认值作为调优起点）：
+
+```env
+CHAT_BACKEND=pydantic_ai          # 留空或 legacy 回滚旧实现
+CHAT_LLM_PROVIDER=                # 留空沿用 LLM_MODE；可选 gemini / gemini_openai / kimi_coding / openai_compatible
+CHAT_LLM_MODEL=                   # 留空沿用对应提供方模型
+CHAT_REASONING_EFFORT=            # 留空沿用对应提供方思考强度
+CHAT_OUTPUT_MODE=auto             # auto / native / tool / prompted
+CHAT_TOTAL_BUDGET_SECONDS=35
+CHAT_REQUEST_LIMIT=4
+CHAT_TOOL_CALLS_LIMIT=6
+GROUP_CONTEXT_ENABLED=true
+GROUP_MESSAGE_RETENTION_HOURS=24
+GROUP_CONTEXT_PRIORITY_MINUTES=30
+GROUP_CONTEXT_MAX_MESSAGES=40
+GROUP_CONTEXT_MAX_CHARS=16000
+GROUP_REPLY_CHAIN_MAX_DEPTH=8
+GROUP_TIMEZONE=Asia/Shanghai
+MEMORY_EXTRACTION_ENABLED=false
+MEMORY_EXTRACTION_INTERVAL_SECONDS=300
+MODERATION_BACKEND=legacy         # 独立灰度审核 Pydantic AI 后端
+```
+
+数据保留与授权流程：
+- **24 小时群聊记录**：仅保存允许群内的正常文本/caption、管理员普通发言和本 Bot 的回复；排除管理命令、系统服务消息、其他 Bot 噪声及待审/已确认广告。所有检索强制过滤 24 小时边界并由后台定期分批清理；消息被确认广告或经 Bot 删除后会立即标记失效并从检索排除。
+- **群友身份档案与自然语言绰号/记忆管理**：按 `(chat_id, user_id)` 记录观察到的昵称/用户名及历史昵称；改昵称不换人、同名不合并。支持直接用自然语言唤醒（`猫猫`、`@Bot` 或回复 Bot）管理绰号与记忆，无需记忆 slash 命令：
+  - 管理员设共享绰号：`猫猫，记住 @alice 的绰号叫老王`、`猫猫，以后叫 @alice 老王`，或直接回复对方消息说 `猫猫，以后叫他老王`；
+  - 本人设公开称呼：`猫猫，叫我老王`、`猫猫，我的绰号是老王`（立即生效，无需审批或二次确认）；
+  - 修改或撤销绰号：`猫猫，把老王改叫阿王`、`猫猫，别再叫 @alice 老王`、`猫猫，忘掉老王这个绰号`；
+  - 查询资料（只读不写入）：`猫猫，老王是谁`、`猫猫，你记得我叫什么吗`、`猫猫，看看你记住了我什么`；
+  - 个人与群体记忆：`猫猫，记住我平时用 Debian`、`猫猫，忘掉我常用 Debian 这条记忆`、`猫猫，记住本群每周五晚测速`（仅管理员）；
+  - 个人主观备注：`猫猫，记录 XXX 是……` 会保存为仅本人可见的个人主观备注，绝不写入共享绰号、公开档案或群记忆，也不会向其他成员泄露；
+  - 遇到重名、缺目标或指代冲突时不写入，先简短追问确认（确认状态严格绑定同群同发言人）；执行过 `/memory off` 时不会绕过关闭状态，可说 `猫猫，开启我的记忆` 重新开启（不会自动开启后台提取）。
+- **兼容旧命令与自助管理**：保留管理员 `/memory on|off|clear`、`记住：内容`、个人 `/my_memory list|remember|confirm|update|delete|clear|optin|optout|profile` 及群记忆 `/group_memory list|pending|add|confirm|reject|revoke` 和 `/summary [today|yesterday|YYYY-MM-DD]`。开启 `optin` 后，后台低频批处理提取的候选仍进入 `candidate` 状态，需本人确认生效；执行 `clear` 或 `optout` 会撤销未确认候选并设置撤销时间戳，防止并发提取任务复活已清除记忆。
+
 ## DMIT 官方知识库
 
 DMIT 中文文档知识库仅用于 `DMIT_KNOWLEDGE_GROUP_IDS` 配置的群组；例如：

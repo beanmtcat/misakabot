@@ -19,6 +19,7 @@ from .bot_commands import register_bot_commands
 from .config import Settings
 from .gateway import AiogramGateway
 from .join_verify import TurnstileVerifier, join_verify_page
+from .memory_agent import MemoryExtractionService
 from .onboarding import OnboardingService
 from .repository import AuditRepository
 from .telegram_init_data import InitDataError, verify_init_data
@@ -49,6 +50,7 @@ def build_webhook_app(
     repository: AuditRepository,
     onboarding: OnboardingService | None = None,
     turnstile: TurnstileVerifier | None = None,
+    memory_extractor: MemoryExtractionService | None = None,
 ) -> FastAPI:
     app = create_app(settings, repository)
     verifier = turnstile or TurnstileVerifier(settings.turnstile_secret_key)
@@ -68,7 +70,12 @@ def build_webhook_app(
             # The gateway also drains durable, delayed notice deletions after a restart.
             gateway = onboarding.gateway if isinstance(onboarding.gateway, AiogramGateway) else None
             expiry_task = asyncio.create_task(verification_expiry_worker(
-                onboarding, gateway, allowed_group_ids=settings.allowed_group_ids
+                onboarding,
+                gateway,
+                allowed_group_ids=settings.allowed_group_ids,
+                group_message_retention_hours=settings.group_message_retention_hours,
+                memory_extractor=memory_extractor,
+                memory_extraction_interval_seconds=settings.memory_extraction_interval_seconds,
             ))
         logger.info("webhook.registered url=%s", settings.telegram_webhook_url)
         try:

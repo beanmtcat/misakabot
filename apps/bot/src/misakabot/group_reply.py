@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 
 from aiogram import Bot
 from aiogram.enums import ChatAction
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from .domain import ReplyRequest
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
+from .memory_command import MemoryCommandService, might_be_memory_command
 from .repository import AuditRepository
 
 logger = logging.getLogger(__name__)
@@ -72,7 +74,7 @@ def _memory_request(text: str) -> tuple[str, str | None] | None:
     return ("remember", match.group(1).strip()[:400]) if match else None
 
 
-def _is_sensitive_memory(content: str) -> bool:
+def is_sensitive_memory(content: str) -> bool:
     """Never persist obvious credentials even if a member asks the Bot to remember them."""
     return bool(
         re.search(
@@ -83,6 +85,9 @@ def _is_sensitive_memory(content: str) -> bool:
             content,
         )
     )
+
+
+_is_sensitive_memory = is_sensitive_memory
 
 
 class GroupReplyService:
@@ -97,6 +102,7 @@ class GroupReplyService:
         bot_username: str | None,
         knowledge_group_ids: frozenset[int],
         is_authorized_admin: AdminChecker | None = None,
+        memory_command_service: MemoryCommandService | None = None,
     ) -> None:
         self.bot: Bot = bot
         self.repository: AuditRepository = repository
@@ -105,6 +111,24 @@ class GroupReplyService:
         self.bot_username: str | None = bot_username
         self.knowledge_group_ids: frozenset[int] = knowledge_group_ids
         self.is_authorized_admin: AdminChecker | None = is_authorized_admin
+        if memory_command_service is not None:
+            self.memory_command_service: MemoryCommandService | None = memory_command_service
+        elif client is not None and hasattr(client, "bundle"):
+            from .pydantic_chat import PydanticGroupReplyClient
+
+            if isinstance(client, PydanticGroupReplyClient):
+                self.memory_command_service = MemoryCommandService(
+                    client.bundle,
+                    repository,
+                    is_authorized_admin,
+                    bot_user_id=bot_user_id,
+                    bot_username=bot_username,
+                    total_budget_seconds=min(client.total_budget_seconds, 15.0),
+                )
+            else:
+                self.memory_command_service = None
+        else:
+            self.memory_command_service = None
 
     async def handle_memory_request(
         self, message: Message, action: str, content: str | None = None
@@ -127,7 +151,7 @@ class GroupReplyService:
             repository.set_assistant_memory_enabled(chat_id, user_id, False, now)
             _ = await message.reply("已关闭长期记忆；已有记忆不会用于后续回答。/memory clear 可删除。")
         elif action == "clear":
-            deleted = repository.clear_assistant_memories(chat_id, user_id)
+            deleted = repository.revoke_all_user_memories(chat_id, user_id, now)
             _ = await message.reply(f"已删除 {deleted} 条长期记忆。")
         elif action == "help":
             state = "开启" if repository.assistant_memory_enabled(chat_id, user_id) else "关闭"
@@ -190,24 +214,91 @@ class GroupReplyService:
         if memory_request is not None:
             await self.handle_memory_request(message, *memory_request)
             return
-        replied_text = _message_text(message.reply_to_message) if message.reply_to_message else None
+        if self.memory_command_service is not None and (
+            self.memory_command_service.has_active_clarification(message.chat.id, message.from_user.id)
+            or might_be_memory_command(user_message)
+        ):
+            cmd_reply = await self.memory_command_service.try_handle(message, user_message)
+            if cmd_reply is not None:
+                sent_cmd = await message.reply(cmd_reply)
+                try:
+                    now = datetime.now(timezone.utc).isoformat()
+                    if self.bot_user_id is not None:
+                        self.repository.upsert_group_message(
+                            chat_id=message.chat.id,
+                            message_id=sent_cmd.message_id,
+                            user_id=self.bot_user_id,
+                            display_name=self.bot_username or "Bot",
+                            username=self.bot_username,
+                            is_bot=True,
+                            text=cmd_reply,
+                            reply_to_message_id=message.message_id,
+                            sent_at=now,
+                            now=now,
+                        )
+                except Exception:
+                    logger.exception(
+                        "group_reply.memory_command_log_failed chat_id=%s message_id=%s",
+                        message.chat.id,
+                        message.message_id,
+                    )
+                return
+        replied = message.reply_to_message
+        replied_text = _message_text(replied) if replied else None
         repository = self.repository
-        conversation = tuple(repository.assistant_context(message.chat.id, message.from_user.id))
+        now_dt = datetime.now(timezone.utc)
+        use_pydantic = hasattr(group_reply_client, "reply_structured")
+        conversation = (
+            () if use_pydantic else tuple(repository.assistant_context(message.chat.id, message.from_user.id))
+        )
         memories = (
             tuple(repository.assistant_memories(message.chat.id, message.from_user.id))
             if repository.assistant_memory_enabled(message.chat.id, message.from_user.id)
             else ()
         )
-        knowledge = dmit_knowledge_for_query(user_message) if message.chat.id in dmit_knowledge_group_ids else ()
+        knowledge = (
+            () if use_pydantic
+            else (dmit_knowledge_for_query(user_message) if message.chat.id in dmit_knowledge_group_ids else ())
+        )
         thinking_task = asyncio.create_task(self.keep_typing(message))
         try:
-            answer = await group_reply_client.reply(
-                user_message,
-                replied_text,
-                conversation=conversation,
-                memories=memories,
-                knowledge=knowledge,
-            )
+            if use_pydantic:
+                from .pydantic_chat import PydanticGroupReplyClient
+
+                assert isinstance(group_reply_client, PydanticGroupReplyClient)
+                replied_from = replied.from_user if replied else None
+                request = ReplyRequest(
+                    chat_id=message.chat.id,
+                    user_id=message.from_user.id,
+                    message_id=message.message_id,
+                    user_message=user_message,
+                    sender_display_name=message.from_user.full_name,
+                    sender_username=message.from_user.username,
+                    replied_message=replied_text,
+                    replied_message_id=replied.message_id if replied else None,
+                    replied_author_id=replied_from.id if replied_from else None,
+                    replied_author_name=replied_from.full_name if replied_from else None,
+                    replied_author_is_bot=bool(
+                        replied_from is not None
+                        and self.bot_user_id is not None
+                        and replied_from.id == self.bot_user_id
+                    ),
+                    conversation=conversation,
+                    memories=memories,
+                    knowledge=knowledge,
+                    dmit_allowed=message.chat.id in dmit_knowledge_group_ids,
+                    now=now_dt,
+                )
+                structured = await group_reply_client.reply_structured(request)
+                answer = structured.answer
+            else:
+                answer = await group_reply_client.reply(
+                    user_message,
+                    replied_text,
+                    conversation=conversation,
+                    memories=memories,
+                    knowledge=knowledge,
+                )
         except Exception:
             logger.exception(
                 "group_reply.failed chat_id=%s message_id=%s user_id=%s",
@@ -221,11 +312,24 @@ class GroupReplyService:
             _ = thinking_task.cancel()
             with suppress(asyncio.CancelledError):
                 await thinking_task
-        _ = await message.reply(answer)
+        sent = await message.reply(answer)
         try:
             now = datetime.now(timezone.utc).isoformat()
             repository.record_assistant_message(message.chat.id, message.from_user.id, "user", user_message, now)
             repository.record_assistant_message(message.chat.id, message.from_user.id, "assistant", answer, now)
+            if self.bot_user_id is not None:
+                repository.upsert_group_message(
+                    chat_id=message.chat.id,
+                    message_id=sent.message_id,
+                    user_id=self.bot_user_id,
+                    display_name=self.bot_username or "Bot",
+                    username=self.bot_username,
+                    is_bot=True,
+                    text=answer,
+                    reply_to_message_id=message.message_id,
+                    sent_at=now,
+                    now=now,
+                )
         except Exception:
             # The user already received the reply. A history-write outage must not
             # turn this completed Telegram action into a webhook retry and duplicate it.
@@ -246,3 +350,201 @@ class GroupReplyService:
             if any(_message_text(message).strip().startswith(word) for word in BOT_WAKE_WORDS)
             else "reply",
         )
+
+    async def handle_personal_memory_command(self, message: Message, raw_args: str) -> None:
+        """Self-service personal memory & public profile controls scoped strictly to sender."""
+        if message.from_user is None:
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id
+        now = datetime.now(timezone.utc).isoformat()
+        parts = raw_args.strip().split(maxsplit=1)
+        sub = parts[0].casefold() if parts else "help"
+        rest = parts[1].strip() if len(parts) == 2 else ""
+
+        if sub == "optin":
+            self.repository.set_user_auto_extract(chat_id, user_id, True, now)
+            _ = await message.reply("已开启个人记忆自动提炼候选。提炼结果会先进入待确认状态，不会自动生效。")
+            return
+        if sub == "optout":
+            self.repository.set_user_auto_extract(chat_id, user_id, False, now)
+            _ = await message.reply("已关闭个人记忆自动提炼，并已撤销未确认候选。")
+            return
+        if sub == "clear":
+            deleted = self.repository.revoke_all_user_memories(chat_id, user_id, now)
+            _ = await message.reply(f"已清除你在本群的 {deleted} 条个人记忆及待确认候选。")
+            return
+        if sub == "list":
+            confirmed = self.repository.list_memories(
+                chat_id, scope="user", user_id=user_id, status="confirmed", now_iso=now, limit=20
+            )
+            candidates = self.repository.list_memories(
+                chat_id, scope="user", user_id=user_id, status="candidate", now_iso=now, limit=10
+            )
+            opt_in = self.repository.get_user_memory_opt_in(chat_id, user_id)
+            auto_state = "开启" if (opt_in and opt_in.auto_extract_enabled) else "关闭"
+            lines = [f"本群个人记忆（自动提炼：{auto_state}）："]
+            if confirmed:
+                lines.append("已确认：")
+                lines.extend(f"- #{m.id} {m.content}" for m in confirmed)
+            else:
+                lines.append("已确认：无")
+            if candidates:
+                lines.append("待确认候选（可用 /my_memory confirm <ID> 确认或 delete <ID> 删除）：")
+                lines.extend(f"- #{m.id} {m.content}" for m in candidates)
+            _ = await message.reply("\n".join(lines)[:3000])
+            return
+        if sub == "remember" and rest:
+            if _is_sensitive_memory(rest):
+                _ = await message.reply("为保护安全，不会保存密码、密钥、Token 或订阅链接。")
+                return
+            mem_id = self.repository.create_memory_record(
+                chat_id=chat_id,
+                user_id=user_id,
+                scope="user",
+                memory_key="explicit",
+                content=rest[:400],
+                source_message_id=message.message_id,
+                source_author_id=user_id,
+                source_excerpt=rest[:160],
+                confirmation_type="explicit_user",
+                status="confirmed",
+                now=now,
+            )
+            _ = await message.reply(f"已保存个人记忆 #{mem_id}。")
+            return
+        if sub == "confirm" and rest.isdigit():
+            ok = self.repository.confirm_memory_record(
+                int(rest), chat_id, "explicit_user", now, user_id=user_id
+            )
+            _ = await message.reply("已确认该条个人记忆。" if ok else "未找到可确认的个人候选记忆。")
+            return
+        if sub == "delete" and rest.isdigit():
+            ok = self.repository.revoke_memory_record(int(rest), chat_id, now, user_id=user_id)
+            _ = await message.reply("已删除该条个人记忆。" if ok else "未找到对应的个人记忆。")
+            return
+        if sub == "update":
+            upd = rest.split(maxsplit=1)
+            if len(upd) == 2 and upd[0].isdigit() and upd[1].strip():
+                if _is_sensitive_memory(upd[1]):
+                    _ = await message.reply("为保护安全，不会保存密码、密钥、Token 或订阅链接。")
+                    return
+                new_id = self.repository.supersede_user_memory(
+                    int(upd[0]), chat_id, user_id, upd[1].strip(), now
+                )
+                _ = await message.reply(
+                    f"已更正个人记忆，新版本编号 #{new_id}。" if new_id is not None else "未找到可更正的个人记忆。"
+                )
+                return
+        if sub == "profile":
+            prof = rest.split(maxsplit=1)
+            allowed_fields = {"nickname", "intro", "tech_stack"}
+            if len(prof) == 2 and prof[0].casefold() in allowed_fields:
+                field_name = prof[0].casefold()
+                if _is_sensitive_memory(prof[1]):
+                    _ = await message.reply("为保护安全，公开档案不保存密码、密钥或链接。")
+                    return
+                self.repository.update_member_public_profile(chat_id, user_id, field_name, prof[1].strip(), now)
+                _ = await message.reply(f"已更新本人公开档案字段 {field_name}。")
+                return
+        _ = await message.reply(
+            "\n".join((
+                "个人记忆用法：",
+                "/my_memory list — 查看我的记忆与候选",
+                "/my_memory remember <内容> — 手动保存一条",
+                "/my_memory confirm <ID> — 确认候选记忆",
+                "/my_memory update <ID> <新内容> — 更正记忆",
+                "/my_memory delete <ID> — 删除一条记忆",
+                "/my_memory clear — 清空我在本群的全部个人记忆",
+                "/my_memory optin / optout — 开启或关闭自动提炼候选",
+                "/my_memory profile <nickname|intro|tech_stack> <内容> — 设置公开档案",
+            ))
+        )
+
+    async def handle_group_memory_command(self, message: Message, raw_args: str) -> None:
+        """Admin-only management of confirmed group memories and extracted candidates."""
+        if message.from_user is None:
+            return
+        chat_id = message.chat.id
+        now = datetime.now(timezone.utc).isoformat()
+        parts = raw_args.strip().split(maxsplit=1)
+        sub = parts[0].casefold() if parts else "list"
+        rest = parts[1].strip() if len(parts) == 2 else ""
+
+        if sub == "add" and rest:
+            if _is_sensitive_memory(rest):
+                _ = await message.reply("为保护安全，群记忆不保存密钥、Token 或订阅链接。")
+                return
+            mem_id = self.repository.create_memory_record(
+                chat_id=chat_id,
+                user_id=None,
+                scope="group",
+                memory_key="admin_note",
+                content=rest[:400],
+                source_message_id=message.message_id,
+                source_author_id=message.from_user.id,
+                source_excerpt=rest[:160],
+                confirmation_type="admin_confirmed",
+                status="confirmed",
+                now=now,
+            )
+            _ = await message.reply(f"已确认并保存群公共记忆 #{mem_id}。")
+            return
+        if sub == "confirm" and rest.isdigit():
+            ok = self.repository.confirm_memory_record(int(rest), chat_id, "admin_confirmed", now)
+            _ = await message.reply("已确认该条群记忆。" if ok else "未找到待确认的群记忆候选。")
+            return
+        if sub in {"reject", "revoke", "delete"} and rest.isdigit():
+            ok = self.repository.revoke_memory_record(int(rest), chat_id, now)
+            _ = await message.reply("已撤销/拒绝该条群记忆。" if ok else "未找到对应的群记忆。")
+            return
+        if sub == "pending":
+            pending = self.repository.list_memories(
+                chat_id, scope="group", status="candidate", now_iso=now, limit=10
+            )
+            if not pending:
+                _ = await message.reply("本群暂无待确认的群体记忆候选。")
+                return
+            for item in pending[:5]:
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="✅ 确认入库", callback_data=f"gmem:confirm:{item.id}"),
+                        InlineKeyboardButton(text="❌ 拒绝", callback_data=f"gmem:reject:{item.id}"),
+                    ]]
+                )
+                src = f"（来源消息 #{item.source_message_id}）" if item.source_message_id else ""
+                _ = await message.reply(f"群记忆候选 #{item.id}{src}：\n{item.content}", reply_markup=kb)
+            return
+        confirmed = self.repository.list_memories(
+            chat_id, scope="group", status="confirmed", now_iso=now, limit=20
+        )
+        if not confirmed:
+            _ = await message.reply(
+                "本群暂无已确认公共记忆。\n用法：/group_memory add <内容> | pending | confirm <ID> | revoke <ID>"
+            )
+            return
+        lines = ["本群已确认公共记忆："] + [f"- #{m.id} {m.content}" for m in confirmed]
+        _ = await message.reply("\n".join(lines)[:3000])
+
+    async def handle_day_summary_command(self, message: Message, date_arg: str) -> None:
+        """Run bounded paginated full-day discussion summary when Pydantic AI backend is active."""
+        from .pydantic_chat import PydanticGroupReplyClient
+
+        if not isinstance(self.client, PydanticGroupReplyClient):
+            _ = await message.reply("全天讨论总结需要启用 Pydantic AI 聊天后端（CHAT_BACKEND=pydantic_ai）。")
+            return
+        thinking_task = asyncio.create_task(self.keep_typing(message))
+        try:
+            report = await self.client.summarize_day_discussions(
+                message.chat.id,
+                date_str=date_arg.strip() or "today",
+            )
+        except Exception:
+            logger.exception("group_reply.day_summary_failed chat_id=%s", message.chat.id)
+            _ = await message.reply("抱歉，生成讨论总结时超时或失败，请稍后再试。")
+            return
+        finally:
+            _ = thinking_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await thinking_task
+        _ = await message.reply(report.summary)

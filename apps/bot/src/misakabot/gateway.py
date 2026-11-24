@@ -78,6 +78,12 @@ class AiogramGateway:
         for key in [item for item in self._challenge_member_labels if item[:2] == (chat_id, message_id)]:
             _ = self._challenge_member_labels.pop(key, None)
         _ = await self.bot.delete_message(chat_id, message_id)
+        try:
+            _ = self.repository.invalidate_group_message(
+                chat_id, message_id, "deleted", datetime.now(timezone.utc).isoformat()
+            )
+        except Exception:
+            logger.debug("gateway.invalidate_deleted_group_message_failed chat_id=%s message_id=%s", chat_id, message_id)
 
     async def restrict_member(self, chat_id: int, user_id: int, minutes: int) -> None:
         from datetime import datetime, timedelta, timezone

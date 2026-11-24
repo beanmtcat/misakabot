@@ -51,7 +51,7 @@ def _is_evidence_array(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
-class _ModerationResponse(BaseModel):
+class ModerationResponse(BaseModel):
     is_ad: StrictBool
     confidence: float = Field(ge=0, le=1, strict=True, allow_inf_nan=False)
     category: str = "other"
@@ -79,6 +79,9 @@ class _ModerationResponse(BaseModel):
     @classmethod
     def string_evidence(cls, value: object) -> list[str]:
         return [item for item in value if isinstance(item, str)] if _is_evidence_array(value) else []
+
+
+_ModerationResponse = ModerationResponse
 
 
 def _reply_content(response: httpx.Response) -> str:

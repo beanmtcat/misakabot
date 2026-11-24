@@ -66,6 +66,7 @@ class ModerationService:
             else:
                 action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
             event_id = self.repository.record(incoming, normalized, signals, verdict, action, review)
+            content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
             logger.info(
                 "moderation.first_observed_audited chat_id=%s message_id=%s user_id=%s action=%s event_id=%s",
                 incoming.chat_id,
@@ -74,16 +75,17 @@ class ModerationService:
                 action,
                 event_id,
             )
-            return ModerationOutcome(action, verdict, signals, event_id)
+            return ModerationOutcome(action, verdict, signals, event_id, content_version=content_version)
         if not signals.is_suspicious and not signals.requires_semantic_review:
             event_id = self.repository.record(
                 incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED
             )
+            content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
             logger.info(
                 "moderation.allowed chat_id=%s message_id=%s user_id=%s signal_score=%s",
                 incoming.chat_id, incoming.message_id, incoming.user_id, signals.score,
             )
-            return ModerationOutcome(Action.ALLOW, None, signals, event_id)
+            return ModerationOutcome(Action.ALLOW, None, signals, event_id, content_version=content_version)
 
         # Rules are intentionally only a routing signal. Do not delete or mute before Kimi has
         # confirmed the content: Telegram cannot restore a false-positive message afterwards.
@@ -118,12 +120,13 @@ class ModerationService:
         else:
             action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
         event_id = self.repository.record(incoming, normalized, signals, verdict, action, review)
+        content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
         logger.info(
             "moderation.resolved chat_id=%s message_id=%s user_id=%s action=%s confidence=%.2f category=%s event_id=%s",
             incoming.chat_id, incoming.message_id, incoming.user_id, action,
             verdict.confidence, verdict.category, event_id,
         )
-        return ModerationOutcome(action, verdict, signals, event_id)
+        return ModerationOutcome(action, verdict, signals, event_id, content_version=content_version)
 
     def record_administrator_message(self, incoming: MessageInput) -> int:
         """Keep an audit trail for group administrators without moderating them."""
