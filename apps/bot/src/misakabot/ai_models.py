@@ -88,7 +88,9 @@ def _resolve_output_mode(configured: str, provider: str) -> OutputMode:
     return "tool"
 
 
-def _google_thinking_value(effort: str) -> bool | Literal["minimal", "low", "medium", "high"] | None:
+def _google_thinking_value(
+    effort: str,
+) -> bool | Literal["minimal", "low", "medium", "high", "xhigh"] | None:
     if effort == "none":
         return False
     if effort == "minimal":
@@ -99,6 +101,8 @@ def _google_thinking_value(effort: str) -> bool | Literal["minimal", "low", "med
         return "medium"
     if effort == "high":
         return "high"
+    if effort == "xhigh":
+        return "xhigh"
     return None
 
 

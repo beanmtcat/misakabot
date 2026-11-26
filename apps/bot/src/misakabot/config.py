@@ -23,6 +23,19 @@ def _optional_positive_int(raw: str | None) -> int | None:
     return int(cleaned)
 
 
+def _optional_strict_positive_int(raw: str | None, name: str) -> int | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a positive integer") from error
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def _optional_positive_float(raw: str | None, *, default: float | None = None) -> float | None:
     if raw is None:
         return default
@@ -99,6 +112,8 @@ class Settings:
     audit_api_port: int = 8080
     audit_web_app_url: str = ""
     bot_reply_enabled: bool = True
+    bot_owner_user_id: int | None = None
+    bot_owner_display_name: str = "猫子"
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
@@ -135,6 +150,10 @@ class Settings:
             raise ValueError("Group context limits must be positive (max_chars >= 500)")
         if self.group_reply_chain_max_depth < 1:
             raise ValueError("GROUP_REPLY_CHAIN_MAX_DEPTH must be >= 1")
+        if self.bot_owner_user_id is not None and (
+            isinstance(self.bot_owner_user_id, bool) or self.bot_owner_user_id <= 0
+        ):
+            raise ValueError("BOT_OWNER_USER_ID must be a positive integer")
         try:
             _ = ZoneInfo(self.group_timezone)
         except ZoneInfoNotFoundError as error:
@@ -234,5 +253,9 @@ class Settings:
             audit_api_port=int(os.environ.get("AUDIT_API_PORT", "8080")),
             audit_web_app_url=os.environ.get("AUDIT_WEB_APP_URL", "").rstrip("/"),
             bot_reply_enabled=os.environ.get("BOT_REPLY_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
+            bot_owner_user_id=_optional_strict_positive_int(
+                os.environ.get("BOT_OWNER_USER_ID"), "BOT_OWNER_USER_ID"
+            ),
+            bot_owner_display_name=os.environ.get("BOT_OWNER_DISPLAY_NAME", "猫子").strip() or "猫子",
             log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         )

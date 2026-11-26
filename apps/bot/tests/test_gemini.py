@@ -83,6 +83,28 @@ class ReasoningEffortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.gemini_reasoning_effort, "low")
         self.assertEqual(settings.kimi_reasoning_effort, "high")
 
+    async def test_gemini_4_hydrogen_model_and_xhigh_effort(self) -> None:
+        from misakabot.ai_models import build_chat_model_bundle
+
+        with patch.dict(os.environ, {
+            **self.BASE_ENV,
+            "LLM_MODE": "gemini",
+            "GEMINI_API_KEY": "test-key",
+            "GEMINI_MODEL": "gemini-4-hydrogen",
+            "GEMINI_REASONING_EFFORT": "xhigh",
+            "CHAT_BACKEND": "pydantic_ai",
+        }, clear=True):
+            settings = Settings.from_environment()
+        self.assertEqual(settings.gemini_model, "gemini-4-hydrogen")
+        self.assertEqual(settings.gemini_reasoning_effort, "xhigh")
+        bundle = build_chat_model_bundle(settings)
+        try:
+            self.assertEqual(bundle.provider_name, "gemini")
+            self.assertEqual(bundle.model_name, "gemini-4-hydrogen")
+            self.assertEqual(bundle.model_settings.get("thinking") if bundle.model_settings else None, "xhigh")
+        finally:
+            await bundle.aclose()
+
     def test_unset_keeps_provider_default(self) -> None:
         with patch.dict(os.environ, self.BASE_ENV, clear=True):
             settings = Settings.from_environment()

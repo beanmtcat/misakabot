@@ -192,7 +192,7 @@ Gemini 使用 [Google 官方 OpenAI 兼容接口](https://ai.google.dev/gemini-a
 | 变量 | 可选值 | 留空时 |
 | --- | --- | --- |
 | `KIMI_REASONING_EFFORT` | `low`、`high`、`max` | K3.1 Pro 默认 `max` |
-| `GEMINI_REASONING_EFFORT` | `none`、`minimal`、`low`、`medium`、`high` | 模型默认（多为动态思考） |
+| `GEMINI_REASONING_EFFORT` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` | 模型默认（多为动态思考） |
 
 设置后会作为请求里的 `reasoning_effort` 字段发送，同一提供方的审核和群聊回复共用一个值。不在上表里的值启动时直接报错。表中只是提供方接受的全部取值，具体模型可能只支持其中一部分：例如 Gemini 的 `none`（关闭思考）只适用于 2.5 系列，部分新版 Flash 不支持 `minimal`；`gemini-flash-latest` 指向的模型会随 Google 发布而切换。模型不支持时接口返回 400，`llm.request_failed` 日志会给出原因，此时审核静默放行、群聊回复失败。思考越多耗时越长：单次请求超时为 15 秒，提高到 `high` / `max` 前请先观察 `llm.*.request` 与响应日志的耗时。请求日志会记录当前生效的 `reasoning_effort`，未设置时显示 `default`。
 
@@ -243,6 +243,8 @@ GROUP_TIMEZONE=Asia/Shanghai
 MEMORY_EXTRACTION_ENABLED=false
 MEMORY_EXTRACTION_INTERVAL_SECONDS=300
 MODERATION_BACKEND=legacy         # 独立灰度审核 Pydantic AI 后端
+BOT_OWNER_USER_ID=                # 可选：按 Telegram 数字 user_id 绑定聊天主人身份（留空禁用，不默认使用 ADMIN_USER_IDS）
+BOT_OWNER_DISPLAY_NAME=猫子       # 可选：主人对外显示称呼（默认“猫子”）；仅影响聊天关系，不增加管理/审核/记忆权限
 ```
 
 数据保留与授权流程：

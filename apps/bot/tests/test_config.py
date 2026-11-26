@@ -113,3 +113,55 @@ class SettingsTests(unittest.TestCase):
         ):
             settings = Settings.from_environment()
         self.assertEqual(settings.database_url, "postgresql://misakabot:password@postgres:5432/misakabot")
+
+    def test_bot_owner_identity_configuration_and_validation(self) -> None:
+        # Unset by default and never inferred from ADMIN_USER_IDS
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_BOT_TOKEN": "123:token", "ADMIN_USER_IDS": "1001,1002"},
+            clear=True,
+        ):
+            default_settings = Settings.from_environment()
+        self.assertIsNone(default_settings.bot_owner_user_id)
+        self.assertEqual(default_settings.bot_owner_display_name, "猫子")
+
+        # Valid positive integer & custom display name
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "123:token",
+                "BOT_OWNER_USER_ID": "77001",
+                "BOT_OWNER_DISPLAY_NAME": "  猫子  ",
+            },
+            clear=True,
+        ):
+            configured = Settings.from_environment()
+        self.assertEqual(configured.bot_owner_user_id, 77001)
+        self.assertEqual(configured.bot_owner_display_name, "猫子")
+
+        # Blank display name falls back to default
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "123:token",
+                "BOT_OWNER_USER_ID": "77001",
+                "BOT_OWNER_DISPLAY_NAME": "   ",
+            },
+            clear=True,
+        ):
+            fallback = Settings.from_environment()
+        self.assertEqual(fallback.bot_owner_display_name, "猫子")
+
+        # Invalid owner IDs must be rejected
+        for bad_id in ("0", "-1", "-100123", "not-a-number"):
+            with self.subTest(bad_id=bad_id), patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "123:token", "BOT_OWNER_USER_ID": bad_id},
+                clear=True,
+            ):
+                with self.assertRaises(ValueError):
+                    Settings.from_environment()
+        with self.assertRaises(ValueError):
+            Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), bot_owner_user_id=0)
+        with self.assertRaises(ValueError):
+            Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), bot_owner_user_id=-42)

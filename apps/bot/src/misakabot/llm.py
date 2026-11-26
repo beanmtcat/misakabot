@@ -31,7 +31,7 @@ LLM_RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 # Accepted top-level `reasoning_effort` values. Support also varies per model
 # (e.g. "none" only on Gemini 2.5); an unsupported value is a 400 that is logged.
-GEMINI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+GEMINI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 KIMI_REASONING_EFFORTS = frozenset({"low", "high", "max"})
 
 

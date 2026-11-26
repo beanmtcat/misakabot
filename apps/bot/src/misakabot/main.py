@@ -133,6 +133,8 @@ def build_group_reply_client(
             group_context_enabled=settings.group_context_enabled,
             web_search_enabled=settings.web_search_enabled,
             web_search_timeout_seconds=settings.web_search_timeout_seconds,
+            owner_user_id=settings.bot_owner_user_id,
+            owner_display_name=settings.bot_owner_display_name,
         )
     if settings.llm_mode == "gemini":
         if not (settings.gemini_api_base_url and settings.gemini_api_key and settings.gemini_model):
