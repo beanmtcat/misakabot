@@ -249,6 +249,8 @@ async def run_bot(settings: Settings) -> None:
                 repository,
                 retention_hours=settings.group_message_retention_hours,
                 timezone_name=settings.group_timezone,
+                auto_confirm_group_memories=settings.group_memory_auto_confirm,
+                is_authorized_admin=gateway.is_group_administrator,
             )
         dispatcher = build_dispatcher(
             bot,

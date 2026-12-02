@@ -98,6 +98,7 @@ class Settings:
     group_timezone: str = "Asia/Shanghai"
     memory_extraction_enabled: bool = False
     memory_extraction_interval_seconds: int = 300
+    group_memory_auto_confirm: bool = True
     moderation_backend: str = "legacy"
     verification_ttl_minutes: int = 5
     secondary_verification_ttl_minutes: int = 2
@@ -227,6 +228,7 @@ class Settings:
             group_timezone=os.environ.get("GROUP_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
             memory_extraction_enabled=os.environ.get("MEMORY_EXTRACTION_ENABLED", "false").lower() in {"1", "true", "yes", "on"},
             memory_extraction_interval_seconds=int(os.environ.get("MEMORY_EXTRACTION_INTERVAL_SECONDS", "300")),
+            group_memory_auto_confirm=os.environ.get("GROUP_MEMORY_AUTO_CONFIRM", "true").lower() in {"1", "true", "yes", "on"},
             moderation_backend=os.environ.get("MODERATION_BACKEND", "legacy").strip().lower() or "legacy",
             verification_ttl_minutes=int(os.environ.get("JOIN_VERIFICATION_TTL_MINUTES", "5")),
             secondary_verification_ttl_minutes=int(

@@ -238,3 +238,56 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertTrue(accepted.accepted)
         self.assertEqual(accepted.message_id, 10)
         self.assertEqual(repo.group_challenge_snapshot(-1, 2).message_id, 10)
+
+    def test_group_memory_by_kind_queries_eviction_and_source_revocation(self) -> None:
+        repo = self.repository
+        base = self.now - timedelta(hours=1)
+        now_iso = self.now.isoformat()
+        # 12 rules (oldest has keyword "BGP路由黑洞") + 4 auto memes
+        r0 = repo.create_memory_record(
+            chat_id=-10, user_id=None, scope="group", memory_key="rule_bgp",
+            content="群规0：BGP路由黑洞看公告", source_message_id=10, source_author_id=1,
+            source_excerpt="r0", confirmation_type="admin_confirmed",
+            status="confirmed", now=base.isoformat(),
+        )
+        for idx in range(1, 12):
+            ts = (base + timedelta(minutes=idx)).isoformat()
+            repo.create_memory_record(
+                chat_id=-10, user_id=None, scope="group", memory_key=f"rule_{idx}",
+                content=f"群规{idx}：常规条目", source_message_id=10 + idx, source_author_id=1,
+                source_excerpt=f"r{idx}", confirmation_type="admin_auto_confirmed",
+                status="confirmed", now=ts,
+            )
+        m_ids: list[int] = []
+        for idx in range(4):
+            ts = (base + timedelta(minutes=30 + idx)).isoformat()
+            m_ids.append(repo.create_memory_record(
+                chat_id=-10, user_id=None, scope="group", memory_key=f"meme_{idx}",
+                content=f"群梗{idx}：Cloudflare大善人_{idx}", source_message_id=100 + idx,
+                source_author_id=20 + idx, source_excerpt=f"m{idx}",
+                confirmation_type="auto_meme", status="confirmed", now=ts,
+            ))
+
+        # On-demand search finds oldest keyword-matched rule even among 12 rules
+        matched_rules = repo.search_group_memories_by_kind(
+            -10, {"bgp路由黑洞", "公告"}, kind="rule", now_iso=now_iso, limit=10
+        )
+        self.assertEqual([r.id for r in matched_rules], [r0])
+        recent_rules = repo.list_group_memories_by_kind(-10, kind="rule", now_iso=now_iso, limit=10)
+        self.assertEqual(len(recent_rules), 10)
+        matched_memes = repo.search_group_memories_by_kind(
+            -10, {"cloudflare"}, kind="meme", now_iso=now_iso, limit=5
+        )
+        self.assertEqual(len(matched_memes), 4)
+
+        # Evict oldest auto memes keeping 2; admin rules untouched
+        evicted = repo.evict_oldest_auto_group_memes(-10, keep_limit=2, now=now_iso)
+        self.assertEqual(evicted, 2)
+        remaining_memes = repo.list_group_memories_by_kind(-10, kind="meme", now_iso=now_iso, limit=10)
+        self.assertEqual({m.id for m in remaining_memes}, {m_ids[2], m_ids[3]})
+        self.assertEqual(len(repo.list_group_memories_by_kind(-10, kind="rule", now_iso=now_iso, limit=20)), 12)
+
+        # Revoke by message_id and by blocked user
+        self.assertEqual(repo.revoke_group_memories_by_source(now=now_iso, chat_id=-10, source_message_id=102), 1)
+        repo.block_user(23, "测试广告封禁", now_iso)
+        self.assertEqual(repo.list_group_memories_by_kind(-10, kind="meme", now_iso=now_iso, limit=10), [])

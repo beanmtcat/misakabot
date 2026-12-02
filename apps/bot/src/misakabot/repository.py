@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
 from pathlib import Path
-from typing import LiteralString, cast
+from typing import Literal, LiteralString, cast
 
 from typing_extensions import override
+
+logger = logging.getLogger(__name__)
+logger.addHandler(logging.NullHandler())
 
 from .database import DatabaseConnection, PostgresConnection, SqliteConnection
 from .domain import (
     Action,
     ExtractionCursorRecord,
+    GROUP_RULE_CONFIRMATION_TYPES,
     GroupMemberAliasRecord,
     GroupMemberRecord,
     GroupMessageRecord,
@@ -994,13 +999,32 @@ class AuditRepository:
         """Exclude a message from group context after confirmed ad review or bot deletion."""
         if status not in {"invalidated", "deleted"}:
             raise ValueError(f"Unsupported group message status: {status}")
-        return self.execute_write(
+        updated = self.execute_write(
             """
             UPDATE group_messages SET status=%s, updated_at=%s
             WHERE chat_id=%s AND message_id=%s
             """,
             (status, now, chat_id, message_id),
         ) == 1
+        try:
+            revoked = self.revoke_group_memories_by_source(
+                now=now, chat_id=chat_id, source_message_id=message_id
+            )
+            if revoked:
+                logger.info(
+                    "repository.group_memories_revoked_by_message chat_id=%s message_id=%s count=%s",
+                    chat_id,
+                    message_id,
+                    revoked,
+                )
+        except Exception:
+            logger.warning(
+                "repository.revoke_group_memories_by_message_failed chat_id=%s message_id=%s",
+                chat_id,
+                message_id,
+                exc_info=True,
+            )
+        return updated
 
     def prune_expired_group_messages(self, cutoff_iso: str, batch_limit: int = 500) -> int:
         """Delete expired group chat messages in bounded batches."""
@@ -2891,6 +2915,83 @@ class AuditRepository:
             (now, memory_id, chat_id),
         ) == 1
 
+    def revoke_group_memories_by_source(
+        self,
+        *,
+        now: str,
+        chat_id: int | None = None,
+        source_message_id: int | None = None,
+        source_author_id: int | None = None,
+    ) -> int:
+        """Soft-revoke group memories tied to an invalidated source message or blocked author."""
+        total = 0
+        if chat_id is not None and source_message_id is not None:
+            total += self.execute_write(
+                """
+                UPDATE long_term_memories
+                SET status='revoked', updated_at=%s
+                WHERE scope='group' AND chat_id=%s AND source_message_id=%s
+                  AND status IN ('candidate', 'confirmed')
+                """,
+                (now, chat_id, source_message_id),
+            )
+        if source_author_id is not None:
+            if chat_id is not None:
+                total += self.execute_write(
+                    """
+                    UPDATE long_term_memories
+                    SET status='revoked', updated_at=%s
+                    WHERE scope='group' AND chat_id=%s AND source_author_id=%s
+                      AND status IN ('candidate', 'confirmed')
+                    """,
+                    (now, chat_id, source_author_id),
+                )
+            else:
+                total += self.execute_write(
+                    """
+                    UPDATE long_term_memories
+                    SET status='revoked', updated_at=%s
+                    WHERE scope='group' AND source_author_id=%s
+                      AND status IN ('candidate', 'confirmed')
+                    """,
+                    (now, source_author_id),
+                )
+        return total
+
+    def evict_oldest_auto_group_memes(
+        self, chat_id: int, keep_limit: int, now: str
+    ) -> int:
+        """Soft-revoke oldest non-admin auto group memes when exceeding keep_limit (admin rules untouched)."""
+        if keep_limit < 0:
+            keep_limit = 0
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM long_term_memories
+                WHERE chat_id=%s AND scope='group' AND status='confirmed'
+                  AND confirmation_type NOT IN ('admin_confirmed', 'admin_auto_confirmed')
+                  AND (expires_at IS NULL OR expires_at > %s)
+                ORDER BY updated_at ASC, id ASC
+                """,
+                (chat_id, now),
+            ).fetchall()
+            excess = len(rows) - keep_limit
+            if excess <= 0:
+                return 0
+            evicted = 0
+            for row in rows[:excess]:
+                mem_id = database_integer(row[0])
+                evicted += connection.execute(
+                    """
+                    UPDATE long_term_memories
+                    SET status='revoked', updated_at=%s
+                    WHERE id=%s AND chat_id=%s AND status='confirmed'
+                    """,
+                    (now, mem_id, chat_id),
+                ).rowcount
+            connection.commit()
+            return int(evicted)
+
     def supersede_user_memory(
         self,
         memory_id: int,
@@ -3063,6 +3164,131 @@ class AuditRepository:
             score = sum(
                 min(haystack.count(term), 3) * (3 if len(term) >= 3 else 1)
                 for term in terms
+                if term in haystack
+            )
+            if score > 0:
+                scored.append((score, rec.updated_at, rec.id, rec))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [item[3] for item in scored[:limit]]
+
+    @staticmethod
+    def _group_rule_confirmation_types() -> tuple[str, str]:
+        types = tuple(sorted(GROUP_RULE_CONFIRMATION_TYPES))
+        assert len(types) == 2
+        return types[0], types[1]
+
+    @staticmethod
+    def _escape_like_term(term: str) -> str:
+        escaped = term.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    def list_group_memories_by_kind(
+        self,
+        chat_id: int,
+        *,
+        kind: Literal["rule", "meme"],
+        now_iso: str,
+        limit: int = 10,
+    ) -> list[LongTermMemoryRecord]:
+        """Fetch only confirmed, unexpired group rules or group memes on demand (SQLite & PG)."""
+        if limit <= 0:
+            return []
+        t1, t2 = self._group_rule_confirmation_types()
+        if kind == "rule":
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope='group' AND status='confirmed'
+                  AND confirmation_type IN (%s, %s)
+                  AND (expires_at IS NULL OR expires_at > %s)
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, t1, t2, now_iso, limit),
+            )
+        else:
+            rows = self.query_all(
+                """
+                SELECT id, chat_id, user_id, scope, memory_key, content,
+                       source_message_id, source_author_id, source_excerpt,
+                       confirmation_type, status, created_at, updated_at, expires_at, version
+                FROM long_term_memories
+                WHERE chat_id=%s AND scope='group' AND status='confirmed'
+                  AND confirmation_type NOT IN (%s, %s)
+                  AND (expires_at IS NULL OR expires_at > %s)
+                ORDER BY updated_at DESC, id DESC LIMIT %s
+                """,
+                (chat_id, t1, t2, now_iso, limit),
+            )
+        return [self._row_to_memory(row) for row in rows]
+
+    def search_group_memories_by_kind(
+        self,
+        chat_id: int,
+        terms: set[str],
+        *,
+        kind: Literal["rule", "meme"],
+        now_iso: str,
+        limit: int = 10,
+    ) -> list[LongTermMemoryRecord]:
+        """Search confirmed, unexpired group rules or memes by keyword on demand (SQLite & PG)."""
+        if limit <= 0 or not terms:
+            return []
+        t1, t2 = self._group_rule_confirmation_types()
+        ordered_terms = sorted(
+            {t.casefold() for t in terms if t.strip()},
+            key=lambda item: (-len(item), item),
+        )[:16]
+        if not ordered_terms:
+            return []
+        sql: LiteralString = (
+            """
+            SELECT id, chat_id, user_id, scope, memory_key, content,
+                   source_message_id, source_author_id, source_excerpt,
+                   confirmation_type, status, created_at, updated_at, expires_at, version
+            FROM long_term_memories
+            WHERE chat_id=%s AND scope='group' AND status='confirmed'
+              AND confirmation_type IN (%s, %s)
+              AND (expires_at IS NULL OR expires_at > %s)
+              AND (LOWER(memory_key) LIKE %s ESCAPE '\\' OR LOWER(content) LIKE %s ESCAPE '\\')
+            ORDER BY updated_at DESC, id DESC LIMIT %s
+            """
+            if kind == "rule"
+            else """
+            SELECT id, chat_id, user_id, scope, memory_key, content,
+                   source_message_id, source_author_id, source_excerpt,
+                   confirmation_type, status, created_at, updated_at, expires_at, version
+            FROM long_term_memories
+            WHERE chat_id=%s AND scope='group' AND status='confirmed'
+              AND confirmation_type NOT IN (%s, %s)
+              AND (expires_at IS NULL OR expires_at > %s)
+              AND (LOWER(memory_key) LIKE %s ESCAPE '\\' OR LOWER(content) LIKE %s ESCAPE '\\')
+            ORDER BY updated_at DESC, id DESC LIMIT %s
+            """
+        )
+        per_term_limit = max(limit * 2, 20)
+        matched_by_id: dict[int, LongTermMemoryRecord] = {}
+        with closing(self._connect()) as connection:
+            for term in ordered_terms:
+                pattern = self._escape_like_term(term)
+                cursor = connection.execute(
+                    sql,
+                    (chat_id, t1, t2, now_iso, pattern, pattern, per_term_limit),
+                )
+                columns = cursor.columns
+                for raw in cursor.fetchall():
+                    record = self._row_to_memory(dict(zip(columns, raw, strict=True)))
+                    matched_by_id[record.id] = record
+        if not matched_by_id:
+            return []
+        scored: list[tuple[int, str, int, LongTermMemoryRecord]] = []
+        for rec in matched_by_id.values():
+            haystack = f"{rec.memory_key} {rec.content}".casefold()
+            score = sum(
+                min(haystack.count(term), 3) * (3 if len(term) >= 3 else 1)
+                for term in ordered_terms
                 if term in haystack
             )
             if score > 0:
@@ -3386,6 +3612,22 @@ class AuditRepository:
                 (str(user_id), reason, created_at),
             )
             connection.commit()
+        try:
+            revoked = self.revoke_group_memories_by_source(
+                now=created_at, source_author_id=user_id
+            )
+            if revoked:
+                logger.info(
+                    "repository.group_memories_revoked_by_blocked_user user_id=%s count=%s",
+                    user_id,
+                    revoked,
+                )
+        except Exception:
+            logger.warning(
+                "repository.revoke_group_memories_by_blocked_user_failed user_id=%s",
+                user_id,
+                exc_info=True,
+            )
 
     def unblock_user(self, user_id: int, chat_id: int | None = None) -> bool:
         """Remove the local permanent-ban indicator after Telegram has unbanned the account."""

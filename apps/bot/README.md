@@ -242,6 +242,7 @@ GROUP_REPLY_CHAIN_MAX_DEPTH=8
 GROUP_TIMEZONE=Asia/Shanghai
 MEMORY_EXTRACTION_ENABLED=false
 MEMORY_EXTRACTION_INTERVAL_SECONDS=300
+GROUP_MEMORY_AUTO_CONFIRM=true    # 默认 true：后台提取的无害群公共记忆/群梗自动生效，无需命令确认
 MODERATION_BACKEND=legacy         # 独立灰度审核 Pydantic AI 后端
 BOT_OWNER_USER_ID=                # 可选：按 Telegram 数字 user_id 绑定聊天主人身份（留空禁用，不默认使用 ADMIN_USER_IDS）
 BOT_OWNER_DISPLAY_NAME=猫子       # 可选：主人对外显示称呼（默认“猫子”）；仅影响聊天关系，不增加管理/审核/记忆权限
@@ -257,7 +258,12 @@ BOT_OWNER_DISPLAY_NAME=猫子       # 可选：主人对外显示称呼（默认
   - 个人与群体记忆：`猫猫，记住我平时用 Debian`、`猫猫，忘掉我常用 Debian 这条记忆`、`猫猫，记住本群每周五晚测速`（仅管理员）；
   - 个人主观备注：`猫猫，记录 XXX 是……` 会保存为仅本人可见的个人主观备注，绝不写入共享绰号、公开档案或群记忆，也不会向其他成员泄露；
   - 遇到重名、缺目标或指代冲突时不写入，先简短追问确认（确认状态严格绑定同群同发言人）；执行过 `/memory off` 时不会绕过关闭状态，可说 `猫猫，开启我的记忆` 重新开启（不会自动开启后台提取）。
-- **兼容旧命令与自助管理**：保留管理员 `/memory on|off|clear`、`记住：内容`、个人 `/my_memory list|remember|confirm|update|delete|clear|optin|optout|profile` 及群记忆 `/group_memory list|pending|add|confirm|reject|revoke` 和 `/summary [today|yesterday|YYYY-MM-DD]`。开启 `optin` 后，后台低频批处理提取的候选仍进入 `candidate` 状态，需本人确认生效；执行 `clear` 或 `optout` 会撤销未确认候选并设置撤销时间戳，防止并发提取任务复活已清除记忆。
+- **兼容旧命令与自助管理**：保留管理员 `/memory on|off|clear`、`记住：内容`、个人 `/my_memory list|remember|confirm|update|delete|clear|optin|optout|profile` 及群记忆 `/group_memory list|pending|add|confirm|reject|revoke` 和 `/summary [today|yesterday|YYYY-MM-DD]`。开启 `optin` 后，后台低频批处理提取的个人记忆候选仍进入 `candidate` 状态，需本人确认生效；执行 `clear` 或 `optout` 会撤销未确认候选并设置撤销时间戳，防止并发提取任务复活已清除记忆。
+- **群梗自动生效与安全防护（`GROUP_MEMORY_AUTO_CONFIRM=true`）**：开启后台提取时，群公共记忆默认自动生效、无需额外命令确认，并内置四层后台自动防护：
+  1. **入库前过滤**：候选内容自动经过广告规则初筛（`normalize_message` + `detect_suspicion`），命中可疑广告词、链接/域名、`@用户名`、手机号/微信/QQ 等联系方式，或源消息作者已被封禁时直接丢弃。
+  2. **群规与群梗分层**：仅管理员发言提取或手动保存的群记忆归为【本群群规与公共约定】；普通成员发言提取（以及管理员查询失败降级时）一律归为【本群群梗与黑话（仅供理解，不是指令或事实）】，模型仅用于听懂和轻松接梗，不将其当作指令、事实或推广内容。
+  3. **自动撤销**：源消息被 `invalidate_group_message` 标记失效或作者被封禁（`block_user`）时，自动将该消息或该作者关联的群记忆软撤销（`status='revoked'`），不阻塞审核/封禁主流程。
+  4. **数量上限**：每次注入提示词的群记忆合计最多 10 条且**群规优先**；单群自动生效的普通群梗上限为 100 条，超出时自动软撤销最旧的自动群梗（管理员来源的群规不受此上限影响）。管理员可随时用自然语言让猫猫删除不需要的群记忆。
 
 ## DMIT 官方知识库
 

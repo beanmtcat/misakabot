@@ -161,6 +161,17 @@ class LongTermMemoryRecord:
     version: int = 1
 
 
+GROUP_RULE_CONFIRMATION_TYPES: frozenset[str] = frozenset({
+    "admin_confirmed",
+    "admin_auto_confirmed",
+})
+
+
+def is_group_rule_memory(record: LongTermMemoryRecord) -> bool:
+    """Return True only when a group memory has verified admin provenance (fail closed)."""
+    return record.scope == "group" and record.confirmation_type in GROUP_RULE_CONFIRMATION_TYPES
+
+
 @dataclass(frozen=True)
 class UserMemoryOptInRecord:
     chat_id: int
