@@ -8,7 +8,8 @@ from contextlib import suppress
 from datetime import datetime, timezone
 
 from aiogram import Bot
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .domain import ReplyRequest
@@ -16,6 +17,7 @@ from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
 from .memory_command import MemoryCommandService, might_be_memory_command
 from .repository import AuditRepository
+from .telegram_format import can_send_telegram_html
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -261,6 +263,7 @@ class GroupReplyService:
             else (dmit_knowledge_for_query(user_message) if message.chat.id in dmit_knowledge_group_ids else ())
         )
         thinking_task = asyncio.create_task(self.keep_typing(message))
+        formatted_html: str | None = None
         try:
             if use_pydantic:
                 from .pydantic_chat import PydanticGroupReplyClient
@@ -291,6 +294,7 @@ class GroupReplyService:
                 )
                 structured = await group_reply_client.reply_structured(request)
                 answer = structured.answer
+                formatted_html = structured.telegram_html
             else:
                 answer = await group_reply_client.reply(
                     user_message,
@@ -312,7 +316,19 @@ class GroupReplyService:
             _ = thinking_task.cancel()
             with suppress(asyncio.CancelledError):
                 await thinking_task
-        sent = await message.reply(answer)
+        if formatted_html is not None and can_send_telegram_html(formatted_html):
+            try:
+                sent = await message.reply(formatted_html, parse_mode=ParseMode.HTML)
+            except TelegramBadRequest:
+                logger.warning(
+                    "group_reply.html_parse_fallback chat_id=%s message_id=%s",
+                    message.chat.id,
+                    message.message_id,
+                    exc_info=True,
+                )
+                sent = await message.reply(answer)
+        else:
+            sent = await message.reply(answer)
         try:
             now = datetime.now(timezone.utc).isoformat()
             repository.record_assistant_message(message.chat.id, message.from_user.id, "user", user_message, now)
@@ -547,4 +563,10 @@ class GroupReplyService:
             _ = thinking_task.cancel()
             with suppress(asyncio.CancelledError):
                 await thinking_task
+        if report.telegram_html is not None and can_send_telegram_html(report.telegram_html):
+            try:
+                _ = await message.reply(report.telegram_html, parse_mode=ParseMode.HTML)
+                return
+            except TelegramBadRequest:
+                logger.warning("group_reply.summary_html_parse_fallback chat_id=%s", message.chat.id, exc_info=True)
         _ = await message.reply(report.summary)
