@@ -321,3 +321,29 @@ class GroupChallengeOrphanGuardTests(unittest.IsolatedAsyncioTestCase):
                 token_hash="active",
             ))
             self.assertEqual(repository.due_message_deletions(future), [])
+
+    async def test_welcome_replacement_schedules_delayed_deletion_and_keeps_channel_button(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repository = AuditRepository(Path(directory) / "welcome.sqlite3")
+            repository.initialize()
+            bot = Mock(edit_message_text=AsyncMock())
+            gateway = AiogramGateway(bot, repository)
+            now = datetime.now(timezone.utc)
+
+            await gateway.replace_group_verification_message(
+                -100,
+                77,
+                42,
+                "member",
+                "✅ 入群二次验证通过\n\n欢迎加入群组。",
+                delete_after_seconds=60,
+                welcome_channel_url="https://t.me/dmitnews",
+            )
+
+            bot.edit_message_text.assert_awaited_once()
+            markup = bot.edit_message_text.await_args.kwargs["reply_markup"]
+            self.assertEqual(markup.inline_keyboard[0][0].url, "https://t.me/dmitnews")
+            self.assertEqual(repository.due_message_deletions((now + timedelta(seconds=30)).isoformat()), [])
+            self.assertEqual(repository.due_message_deletions((now + timedelta(seconds=65)).isoformat()), [(-100, 77)])
+            for task in list(gateway._background_tasks):
+                task.cancel()

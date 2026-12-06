@@ -44,6 +44,7 @@ class OnboardingService:
     # permissions, member already left, ...). Afterwards the normal timeout applies.
     UNDELIVERED_CHALLENGE_GRACE_MINUTES: int = 30
     RECOVERED_CHALLENGE_MINIMUM_SECONDS: int = 60
+    TEMPORARY_NOTICE_DELETE_SECONDS: int = 60
     MANUAL_JOIN_WELCOME_TEXT: str = (
         "✅ 管理员已批准入群申请\n\n"
         "欢迎加入群组。请完成下方二次验证；完成前暂不能发言。"
@@ -296,7 +297,8 @@ class OnboardingService:
                 snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
                 await self._replace_group_challenge_message(
                     chat_id, snapshot.message_id if snapshot else None, user_id,
-                    "❌ 入群二次验证已终止\n\n该用户已被移出群组。", delete_after_seconds=60,
+                    "❌ 入群二次验证已终止\n\n该用户已被移出群组。",
+                    delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
                 )
             else:
                 _ = await self._complete_verification_departure(chat_id, user_id, now.isoformat())
@@ -320,7 +322,8 @@ class OnboardingService:
             logger.exception("onboarding.departure_ban_failed chat_id=%s user_id=%s", chat_id, user_id)
             await self._replace_group_challenge_message(
                 chat_id, snapshot.message_id if snapshot else None, user_id,
-                "❌ 入群二次验证未完成，用户已退出群组。封禁处理中。", delete_after_seconds=60,
+                "❌ 入群二次验证未完成，用户已退出群组。封禁处理中。",
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
             )
             return False
         now = datetime.now(timezone.utc)
@@ -329,7 +332,8 @@ class OnboardingService:
         if finished:
             await self._replace_group_challenge_message(
                 chat_id, snapshot.message_id if snapshot else None, user_id,
-                self.group_challenge_failure_text, delete_after_seconds=60,
+                self.group_challenge_failure_text,
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
             )
         return finished
 
@@ -735,6 +739,7 @@ class OnboardingService:
             await self._replace_group_challenge_message(
                 result.chat_id, result.message_id, result.user_id or telegram_user_id,
                 self.GROUP_CHALLENGE_WELCOME_TEXT,
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
             )
             return JoinVerificationOutcome(
                 True, OnboardingState.PENDING_FIRST_MESSAGE, "验证通过，已解除禁言。首次发言仍会经 AI 审核。"
@@ -758,6 +763,7 @@ class OnboardingService:
             await self._replace_group_challenge_message(
                 result.chat_id, result.message_id, result.user_id or telegram_user_id,
                 self.group_challenge_failure_text,
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
             )
             return JoinVerificationOutcome(
                 False, OnboardingState.DECLINED, f"三次回答错误，已{self.verification_ban_summary}"
@@ -852,7 +858,13 @@ class OnboardingService:
         self.repository.finalize_group_challenge(
             result.chat_id, result.user_id, datetime.now(timezone.utc).isoformat()
         )
-        await self._replace_group_challenge_message(result.chat_id, result.message_id, result.user_id, text)
+        await self._replace_group_challenge_message(
+            result.chat_id,
+            result.message_id,
+            result.user_id,
+            text,
+            delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+        )
         return JoinVerificationOutcome(
             approved,
             OnboardingState.PENDING_FIRST_MESSAGE if approved else OnboardingState.DECLINED,
@@ -875,7 +887,9 @@ class OnboardingService:
             # before a late edit overwrote their final card. Re-arm cleanup
             # before another Telegram call, including final-card replacement.
             self.repository.schedule_message_deletion(
-                chat_id, message_id, (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+                chat_id,
+                message_id,
+                (datetime.now(timezone.utc) + timedelta(seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS)).isoformat(),
             )
             if snapshot is not None:
                 if snapshot.state in {OnboardingState.VERIFICATION_DEPARTURE_PENDING, OnboardingState.VERIFICATION_DEPARTURE_BANNED}:
@@ -883,17 +897,24 @@ class OnboardingService:
                         chat_id, message_id, user_id,
                         self.group_challenge_failure_text if snapshot.state is OnboardingState.VERIFICATION_DEPARTURE_BANNED
                         else "❌ 入群二次验证未完成，用户已退出群组。封禁处理中。",
-                        delete_after_seconds=60,
+                        delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
                     )
                     return
                 if snapshot.token_hash is None and snapshot.state in {
                     OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING, OnboardingState.DECLINED,
                 }:
+                    approved = snapshot.state is not OnboardingState.DECLINED
                     text = (
-                        self.group_challenge_failure_text if snapshot.state is OnboardingState.DECLINED
-                        else self.GROUP_CHALLENGE_WELCOME_TEXT
+                        self.GROUP_CHALLENGE_WELCOME_TEXT if approved
+                        else self.group_challenge_failure_text
                     )
-                    await self._replace_group_challenge_message(chat_id, message_id, user_id, text)
+                    await self._replace_group_challenge_message(
+                        chat_id,
+                        message_id,
+                        user_id,
+                        text,
+                        delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+                    )
                     return
             await self.gateway.delete_message(chat_id, message_id)
             _ = self.repository.cancel_message_deletion(chat_id, message_id)
@@ -1081,7 +1102,7 @@ class OnboardingService:
                         message_id,
                         user_id,
                         self.group_challenge_failure_text,
-                        delete_after_seconds=60,
+                        delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
                     )
                 logger.info(
                     "onboarding.expiry_already_closed chat_id=%s user_id=%s flow=%s reason=%s",
@@ -1109,7 +1130,7 @@ class OnboardingService:
                     message_id,
                     user_id,
                     self.group_challenge_failure_text,
-                    delete_after_seconds=60,
+                    delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
                 )
             logger.info(
                 "onboarding.expired chat_id=%s user_id=%s flow=%s",

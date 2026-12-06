@@ -269,6 +269,7 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(challenge.state, OnboardingState.PENDING_FIRST_MESSAGE)
         self.assertEqual(self.gateway.released, [(-100123, 42)])
         self.assertIn("欢迎加入群组", self.gateway.replaced_group_verifications[-1][2])
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
         self.assertTrue(self.service.mark_first_message(-100123, 42, datetime.now(timezone.utc)))
         self.assertFalse(self.service.mark_first_message(-100123, 42, datetime.now(timezone.utc)))
@@ -450,6 +451,7 @@ class OnboardingServiceTests(unittest.TestCase):
 
         self.assertTrue(outcome.accepted)
         self.assertEqual(self.gateway.replaced_group_channel_urls[-1], "https://t.me/dmitnews")
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
     def test_second_stage_reopens_when_telegram_cannot_release_member(self) -> None:
         self.gateway = ReleaseFailingGateway()
@@ -480,6 +482,8 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(self.gateway.ban_durations, [1])
         self.assertIn("二次验证未通过", self.gateway.replaced_group_verifications[-1][2])
         self.assertIn("封禁 1 小时", self.gateway.replaced_group_verifications[-1][2])
+        # Final result cards are temporary notices, like timeouts and departures.
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
     def test_group_admin_can_approve_the_second_stage_verification(self) -> None:
         pending = asyncio.run(self.service.start_direct_join(DirectJoinInput(chat_id=-100123, user_id=43)))
@@ -489,6 +493,7 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(outcome.state, OnboardingState.PENDING_FIRST_MESSAGE)
         self.assertEqual(self.gateway.released, [(-100123, 43)])
         self.assertIn("欢迎加入群组", self.gateway.replaced_group_verifications[-1][2])
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
     def test_failed_rotation_recovers_without_resetting_attempts(self) -> None:
         asyncio.run(self.service.start_direct_join(DirectJoinInput(chat_id=-100123, user_id=43)))
@@ -613,7 +618,15 @@ class OnboardingServiceTests(unittest.TestCase):
                 text = self.gateway.replaced_group_verifications[-1][2]
                 self.assertIn("欢迎加入群组" if approved else "二次验证未通过", text)
                 self.assertEqual(self.gateway.replaced_group_verifications[-1][:2], (-100123, message_id))
-                self.assertEqual(self.repository.query_all("SELECT * FROM scheduled_message_deletions"), [])
+                # Approval and rejection cards are both removed after 60 seconds.
+                # Subtests share one repository, so check only this card's job.
+                self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
+                self.assertIn(
+                    (-100123, message_id),
+                    self.repository.due_message_deletions(
+                        (datetime.now(timezone.utc) + timedelta(seconds=61)).isoformat()
+                    ),
+                )
 
     def test_admin_callback_fallback_cannot_override_registered_message(self) -> None:
         pending = asyncio.run(self.service.start_direct_join(DirectJoinInput(chat_id=-100123, user_id=43)))
@@ -650,6 +663,7 @@ class OnboardingServiceTests(unittest.TestCase):
                 finish.set()
                 await asyncio.gather(*tasks)
             self.assertIn("欢迎加入群组", self.gateway.replaced_group_verifications[-1][2])
+            self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
         with self.assertLogs("misakabot.onboarding", level="WARNING"):
             asyncio.run(scenario())
 
@@ -667,6 +681,7 @@ class OnboardingServiceTests(unittest.TestCase):
             with self.assertLogs("misakabot.onboarding", level="WARNING"):
                 asyncio.run(self.service.verify_group_challenge(self._wrong_group_callback(), 43))
         self.assertIn("欢迎加入群组", self.gateway.replaced_group_verifications[-1][2])
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
         self.assertEqual(len(self.gateway.replaced_group_verifications), 2)
         self.assertEqual(self.repository.onboarding_state(-100123, 43), OnboardingState.PENDING_FIRST_MESSAGE)
 
@@ -686,6 +701,7 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(result.state, OnboardingState.PENDING_FIRST_MESSAGE)
         self.assertEqual(self.gateway.replaced_group_verifications[-1][:2], (-100123, 1001))
         self.assertIn("欢迎加入群组", self.gateway.replaced_group_verifications[-1][2])
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
     def test_recovery_with_rejected_registration_is_not_counted_as_sent(self) -> None:
         now = datetime.now(timezone.utc) - timedelta(minutes=3)
@@ -783,6 +799,7 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(self.gateway.banned, [(-100123, 43)])
         self.assertEqual(self.gateway.ban_durations, [1])
         self.assertIn("二次验证未通过", self.gateway.replaced_group_verifications[-1][2])
+        self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
     def test_admin_callback_cannot_resolve_a_token_from_another_group(self) -> None:
         pending = asyncio.run(self.service.start_direct_join(DirectJoinInput(chat_id=-100123, user_id=43)))
