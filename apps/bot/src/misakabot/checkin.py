@@ -207,12 +207,12 @@ class ToxicCheckinService:
             f"☠️ <b>签到成功</b>（{safe_date}）\n\n"
             f"• <b>今日宜</b>：{safe_yi}\n"
             f"• <b>今日忌</b>：{safe_ji}\n"
-            f"• <b>毒签</b>：{safe_remark}"
+            f"• <b>猫猫锐评</b>：{safe_remark}"
         )
         rendered_plain = (
             f"签到成功（{date_str}）\n"
             f"今日宜：{fortune.yi}\n"
             f"今日忌：{fortune.ji}\n"
-            f"毒签：{fortune.remark}"
+            f"猫猫锐评：{fortune.remark}"
         )
         return rendered_html, rendered_plain

@@ -13,7 +13,7 @@ from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import DeleteMessage, SendMessage
+from aiogram.methods import DeleteMessage, SendMessage, SetMessageReaction
 from aiogram.types import Message, Update, User
 
 from misakabot.checkin import (
@@ -177,7 +177,7 @@ class ToxicCheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         self._next_sent_message_id = 500
 
         def _fake_session_call(*args: object, **kwargs: object) -> Message | bool:
-            if len(args) >= 2 and isinstance(args[1], DeleteMessage):
+            if len(args) >= 2 and isinstance(args[1], (DeleteMessage, SetMessageReaction)):
                 return True
             self._next_sent_message_id += 1
             return Message(
@@ -257,29 +257,53 @@ class ToxicCheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         due_after_300 = set(self.repository.due_message_deletions((before + timedelta(seconds=310)).isoformat()))
         self.assertEqual(due_after_300, {(-100, 10), (-100, 501)})
 
-        # Immediate repeat ("猫猫 签到") is suppressed (no reply, no LLM), and trigger message (11) is still scheduled for deletion
+        # Immediate repeat ("猫猫 签到") is suppressed: no reply and no LLM, only a 🥱 reaction
+        # on the trigger message (11), which is still scheduled for deletion.
         await self._feed("猫猫 签到", user_id=42, message_id=11)
         self.client.reply.assert_not_awaited()
-        self.assertEqual(len(self.session.await_args_list), 1)
+        self.assertEqual(len(self.session.await_args_list), 2)
+        reaction = self.session.await_args_list[1].args[1]
+        self.assertIsInstance(reaction, SetMessageReaction)
+        self.assertEqual((reaction.chat_id, reaction.message_id), (-100, 11))
+        self.assertEqual([item.emoji for item in reaction.reaction or []], ["🥱"])
         due_after_repeat = set(self.repository.due_message_deletions((before + timedelta(seconds=310)).isoformat()))
         self.assertEqual(due_after_repeat, {(-100, 10), (-100, 501), (-100, 11)})
 
         # /checkin@TestBot from another member succeeds and schedules both trigger (12) and reply (502)
         await self._feed("/checkin@TestBot", user_id=43, message_id=12)
         self.client.reply.assert_not_awaited()
-        self.assertEqual(len(self.session.await_args_list), 2)
-        self.assertIsInstance(self.session.await_args_list[1].args[1], SendMessage)
+        self.assertEqual(len(self.session.await_args_list), 3)
+        self.assertIsInstance(self.session.await_args_list[2].args[1], SendMessage)
         due_with_slash = set(self.repository.due_message_deletions((before + timedelta(seconds=310)).isoformat()))
         self.assertEqual(due_with_slash, {(-100, 10), (-100, 501), (-100, 11), (-100, 12), (-100, 502)})
 
         # Casual mention of "签到" does not trigger check-in or LLM
         await self._feed("昨天忘记签到了", user_id=44, message_id=13)
         self.client.reply.assert_not_awaited()
-        self.assertEqual(len(self.session.await_args_list), 2)
+        self.assertEqual(len(self.session.await_args_list), 3)
 
         # Disallowed group is ignored completely
         await self._feed("签到", chat_id=-999, user_id=45, message_id=14)
-        self.assertEqual(len(self.session.await_args_list), 2)
+        self.assertEqual(len(self.session.await_args_list), 3)
+
+    async def test_suppressed_checkin_reaction_failure_is_only_logged(self) -> None:
+        await self._feed("签到", user_id=42, message_id=30)
+
+        def _reject_reactions(*args: object, **kwargs: object) -> object:
+            if len(args) >= 2 and isinstance(args[1], SetMessageReaction):
+                raise RuntimeError("reactions are disabled in this group")
+            return True
+
+        self.session.side_effect = _reject_reactions
+        with self.assertLogs("misakabot.group_reply", level="INFO") as logs:
+            await self._feed("签到", user_id=42, message_id=31)
+        self.client.reply.assert_not_awaited()
+        self.assertTrue(any("checkin_reaction_failed" in line for line in logs.output))
+        # The suppressed trigger is still queued for deletion despite the failed reaction.
+        due = self.repository.due_message_deletions(
+            (datetime.now(timezone.utc) + timedelta(seconds=310)).isoformat()
+        )
+        self.assertIn((-100, 31), due)
 
     async def test_c1_checkin_disabled_treats_triggers_as_normal_messages(self) -> None:
         disabled_dispatcher = build_dispatcher(
@@ -407,8 +431,10 @@ class ToxicCheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._feed("签到", dispatcher=zero_dispatcher, user_id=71, message_id=301)
         await self._feed("签到", dispatcher=zero_dispatcher, user_id=71, message_id=302)
-        self.assertEqual(len(self.session.await_args_list), 1)
+        # The repeat only gets a reaction; nothing is queued for deletion.
+        self.assertEqual(len(self.session.await_args_list), 2)
         self.assertIn("签到成功", self.session.await_args_list[0].args[1].text)
+        self.assertIsInstance(self.session.await_args_list[1].args[1], SetMessageReaction)
         self.assertEqual(self.repository.query_all("SELECT * FROM scheduled_message_deletions"), [])
 
     async def test_c2_deletion_scheduler_failure_logs_warning_without_breaking_reply(self) -> None:

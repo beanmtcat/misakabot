@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReactionTypeEmoji
 
 from .checkin import ToxicCheckinService
 from .domain import ReplyRequest
@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 BOT_WAKE_WORDS = ("猫猫",)
+# Acknowledges a check-in silenced by the cooldown or daily cap without a group message.
+# Must be one of Telegram's allowed reaction emoji (🙄 is not).
+CHECKIN_SUPPRESSED_REACTION = "🥱"
 AdminChecker = Callable[[int, int], Awaitable[bool]]
 MessageDeletionScheduler = Callable[[int, int, int], Awaitable[None]]
 
@@ -225,6 +228,22 @@ class GroupReplyService:
                 exc_info=True,
             )
 
+    async def _react_to_suppressed_checkin(self, message: Message) -> None:
+        try:
+            _ = await self.bot.set_message_reaction(
+                message.chat.id,
+                message.message_id,
+                reaction=[ReactionTypeEmoji(emoji=CHECKIN_SUPPRESSED_REACTION)],
+            )
+        except Exception:
+            # Groups may disable reactions; a missing reaction must not break check-in.
+            logger.info(
+                "group_reply.checkin_reaction_failed chat_id=%s message_id=%s",
+                message.chat.id,
+                message.message_id,
+                exc_info=True,
+            )
+
     async def _try_handle_checkin(self, message: Message) -> bool:
         if not self.checkin_enabled or message.from_user is None:
             return False
@@ -237,6 +256,7 @@ class GroupReplyService:
         if not outcome.handled:
             return False
         if outcome.html is None or outcome.plain is None:
+            await self._react_to_suppressed_checkin(message)
             await self._schedule_checkin_message_deletion(message.chat.id, message.message_id)
             logger.info(
                 "group_reply.checkin_suppressed chat_id=%s message_id=%s user_id=%s",
