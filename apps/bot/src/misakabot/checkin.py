@@ -204,7 +204,7 @@ class ToxicCheckinService:
         safe_ji = html.escape(fortune.ji, quote=False)
         safe_remark = html.escape(fortune.remark, quote=False)
         rendered_html = (
-            f"☠️ <b>签到成功</b>（{safe_date}）\n\n"
+            f"🐱 <b>签到成功</b>（{safe_date}）\n\n"
             f"• <b>今日宜</b>：{safe_yi}\n"
             f"• <b>今日忌</b>：{safe_ji}\n"
             f"• <b>猫猫锐评</b>：{safe_remark}"
