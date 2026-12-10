@@ -165,3 +165,39 @@ class SettingsTests(unittest.TestCase):
             Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), bot_owner_user_id=0)
         with self.assertRaises(ValueError):
             Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), bot_owner_user_id=-42)
+
+    def test_checkin_configuration_defaults_and_validation(self) -> None:
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:token"}, clear=True):
+            defaults = Settings.from_environment()
+        self.assertTrue(defaults.checkin_enabled)
+        self.assertEqual(defaults.checkin_delete_after_seconds, 300)
+
+        for raw, expected in (("true", True), ("1", True), ("yes", True), ("on", True), ("false", False), ("0", False)):
+            with self.subTest(checkin_enabled=raw), patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "123:token", "CHECKIN_ENABLED": raw},
+                clear=True,
+            ):
+                self.assertEqual(Settings.from_environment().checkin_enabled, expected)
+
+        for seconds in (0, 60, 300, 86400):
+            with self.subTest(seconds=seconds), patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "123:token", "CHECKIN_DELETE_AFTER_SECONDS": str(seconds)},
+                clear=True,
+            ):
+                self.assertEqual(Settings.from_environment().checkin_delete_after_seconds, seconds)
+
+        for invalid in ("-1", "-300", "86401", "not-a-number"):
+            with self.subTest(invalid=invalid), patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "123:token", "CHECKIN_DELETE_AFTER_SECONDS": invalid},
+                clear=True,
+            ):
+                with self.assertRaises(ValueError):
+                    Settings.from_environment()
+
+        with self.assertRaises(ValueError):
+            Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), checkin_delete_after_seconds=-1)
+        with self.assertRaises(ValueError):
+            Settings(telegram_bot_token="123:token", admin_user_ids=frozenset(), checkin_delete_after_seconds=86401)

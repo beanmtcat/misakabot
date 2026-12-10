@@ -263,6 +263,9 @@ async def run_bot(settings: Settings) -> None:
             group_reply_client=group_reply_client,
             bot_user_id=bot_identity.id,
             bot_username=bot_identity.username,
+            timezone_name=settings.group_timezone,
+            checkin_enabled=settings.checkin_enabled,
+            checkin_delete_after_seconds=settings.checkin_delete_after_seconds,
         )
         logger.info(
             "bot.starting allowed_group_count=%s llm_mode=%s chat_backend=%s moderation_backend=%s transport=%s group_reply_enabled=%s",

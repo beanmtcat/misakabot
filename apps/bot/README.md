@@ -246,6 +246,8 @@ GROUP_MEMORY_AUTO_CONFIRM=true    # 默认 true：后台提取的无害群公共
 MODERATION_BACKEND=legacy         # 独立灰度审核 Pydantic AI 后端
 BOT_OWNER_USER_ID=                # 可选：按 Telegram 数字 user_id 绑定聊天主人身份（留空禁用，不默认使用 ADMIN_USER_IDS）
 BOT_OWNER_DISPLAY_NAME=猫子       # 可选：主人对外显示称呼（默认“猫子”）；仅影响聊天关系，不增加管理/审核/记忆权限
+CHECKIN_ENABLED=true              # 毒舌黄历签到总开关（默认 true，与 BOT_REPLY_ENABLED 互相独立；关闭后签到词按普通消息处理）
+CHECKIN_DELETE_AFTER_SECONDS=300  # 签到回复与成员触发消息的持久化自动删除延时（秒，默认 300；0 表示不删除；范围 0..86400）
 ```
 
 数据保留与授权流程：

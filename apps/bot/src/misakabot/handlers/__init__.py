@@ -24,12 +24,19 @@ def build_dispatcher(
     group_reply_client: GroupReplyClient | None = None,
     bot_user_id: int | None = None,
     bot_username: str | None = None,
+    timezone_name: str = "Asia/Shanghai",
+    checkin_enabled: bool = True,
+    checkin_delete_after_seconds: int = 300,
 ) -> Dispatcher:
     admin = AdminActions(service.gateway, onboarding.repository, admin_user_ids)
     replies = GroupReplyService(
         bot, onboarding.repository, group_reply_client,
         bot_user_id, bot_username, dmit_knowledge_group_ids,
         admin.is_authorized_admin,
+        timezone_name=timezone_name,
+        checkin_enabled=checkin_enabled,
+        checkin_delete_after_seconds=checkin_delete_after_seconds,
+        schedule_message_deletion=getattr(service.gateway, "schedule_message_deletion", None),
     )
     dispatcher = Dispatcher()
     # Commands and service messages must precede the catch-all moderation handler.

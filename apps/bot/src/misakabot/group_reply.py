@@ -12,6 +12,7 @@ from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from .checkin import ToxicCheckinService
 from .domain import ReplyRequest
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
@@ -24,6 +25,7 @@ logger.addHandler(logging.NullHandler())
 
 BOT_WAKE_WORDS = ("猫猫",)
 AdminChecker = Callable[[int, int], Awaitable[bool]]
+MessageDeletionScheduler = Callable[[int, int, int], Awaitable[None]]
 
 def _message_text(message: Message) -> str:
     """Return the user-visible text that is safe to send as short LLM context."""
@@ -105,6 +107,11 @@ class GroupReplyService:
         knowledge_group_ids: frozenset[int],
         is_authorized_admin: AdminChecker | None = None,
         memory_command_service: MemoryCommandService | None = None,
+        timezone_name: str = "Asia/Shanghai",
+        checkin_service: ToxicCheckinService | None = None,
+        checkin_enabled: bool = True,
+        checkin_delete_after_seconds: int = 300,
+        schedule_message_deletion: MessageDeletionScheduler | None = None,
     ) -> None:
         self.bot: Bot = bot
         self.repository: AuditRepository = repository
@@ -113,6 +120,12 @@ class GroupReplyService:
         self.bot_username: str | None = bot_username
         self.knowledge_group_ids: frozenset[int] = knowledge_group_ids
         self.is_authorized_admin: AdminChecker | None = is_authorized_admin
+        self.checkin_enabled: bool = checkin_enabled
+        self.checkin_delete_after_seconds: int = checkin_delete_after_seconds
+        self.schedule_message_deletion: MessageDeletionScheduler | None = schedule_message_deletion
+        self.checkin_service: ToxicCheckinService = (
+            checkin_service if checkin_service is not None else ToxicCheckinService(timezone_name=timezone_name)
+        )
         if memory_command_service is not None:
             self.memory_command_service: MemoryCommandService | None = memory_command_service
         elif client is not None and hasattr(client, "bundle"):
@@ -198,11 +211,95 @@ class GroupReplyService:
                 logger.debug("group_reply.typing_indicator_failed", exc_info=True)
             await asyncio.sleep(4)
 
+    async def _schedule_checkin_message_deletion(self, chat_id: int, message_id: int) -> None:
+        if self.checkin_delete_after_seconds <= 0 or self.schedule_message_deletion is None:
+            return
+        try:
+            await self.schedule_message_deletion(chat_id, message_id, self.checkin_delete_after_seconds)
+        except Exception:
+            logger.warning(
+                "group_reply.checkin_delete_schedule_failed chat_id=%s message_id=%s delay_seconds=%s",
+                chat_id,
+                message_id,
+                self.checkin_delete_after_seconds,
+                exc_info=True,
+            )
+
+    async def _try_handle_checkin(self, message: Message) -> bool:
+        if not self.checkin_enabled or message.from_user is None:
+            return False
+        outcome = self.checkin_service.handle_message(
+            message.chat.id,
+            message.from_user.id,
+            _message_text(message),
+            bot_username=self.bot_username,
+        )
+        if not outcome.handled:
+            return False
+        if outcome.html is None or outcome.plain is None:
+            await self._schedule_checkin_message_deletion(message.chat.id, message.message_id)
+            logger.info(
+                "group_reply.checkin_suppressed chat_id=%s message_id=%s user_id=%s",
+                message.chat.id,
+                message.message_id,
+                message.from_user.id,
+            )
+            return True
+        if can_send_telegram_html(outcome.html):
+            try:
+                sent = await message.reply(outcome.html, parse_mode=ParseMode.HTML)
+            except TelegramBadRequest:
+                logger.warning(
+                    "group_reply.checkin_html_fallback chat_id=%s message_id=%s",
+                    message.chat.id,
+                    message.message_id,
+                    exc_info=True,
+                )
+                sent = await message.reply(outcome.plain)
+        else:
+            sent = await message.reply(outcome.plain)
+        await self._schedule_checkin_message_deletion(message.chat.id, message.message_id)
+        await self._schedule_checkin_message_deletion(message.chat.id, sent.message_id)
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            if self.bot_user_id is not None:
+                self.repository.upsert_group_message(
+                    chat_id=message.chat.id,
+                    message_id=sent.message_id,
+                    user_id=self.bot_user_id,
+                    display_name=self.bot_username or "Bot",
+                    username=self.bot_username,
+                    is_bot=True,
+                    text=outcome.plain,
+                    reply_to_message_id=message.message_id,
+                    sent_at=now,
+                    now=now,
+                )
+        except Exception:
+            logger.exception(
+                "group_reply.checkin_log_failed chat_id=%s message_id=%s user_id=%s",
+                message.chat.id,
+                message.message_id,
+                message.from_user.id,
+            )
+        logger.info(
+            "group_reply.checkin_sent chat_id=%s message_id=%s user_id=%s repeat=%s",
+            message.chat.id,
+            message.message_id,
+            message.from_user.id,
+            outcome.is_repeat,
+        )
+        return True
+
     async def handle(self, message: Message) -> None:
+        if message.from_user is None:
+            return
+        if await self._try_handle_checkin(message):
+            return
         group_reply_client = self.client
         bot_username = self.bot_username
         dmit_knowledge_group_ids = self.knowledge_group_ids
-        if message.from_user is None or group_reply_client is None:
+        if group_reply_client is None:
             return
         if not _is_explicit_bot_reply_trigger(
             message, bot_user_id=self.bot_user_id, bot_username=bot_username

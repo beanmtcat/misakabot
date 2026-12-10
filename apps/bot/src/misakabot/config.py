@@ -113,6 +113,8 @@ class Settings:
     audit_api_port: int = 8080
     audit_web_app_url: str = ""
     bot_reply_enabled: bool = True
+    checkin_enabled: bool = True
+    checkin_delete_after_seconds: int = 300
     bot_owner_user_id: int | None = None
     bot_owner_display_name: str = "猫子"
     log_level: str = "INFO"
@@ -120,6 +122,11 @@ class Settings:
     def __post_init__(self) -> None:
         if not 0 <= self.secondary_verification_ban_hours <= 8784:
             raise ValueError("SECONDARY_VERIFICATION_BAN_HOURS must be 0..8784 (0 = permanent)")
+        if (
+            isinstance(self.checkin_delete_after_seconds, bool)
+            or not 0 <= self.checkin_delete_after_seconds <= 86400
+        ):
+            raise ValueError("CHECKIN_DELETE_AFTER_SECONDS must be 0..86400 (0 = disable auto-delete)")
         for name, value, allowed in (
             ("KIMI_REASONING_EFFORT", self.kimi_reasoning_effort, KIMI_REASONING_EFFORTS),
             ("GEMINI_REASONING_EFFORT", self.gemini_reasoning_effort, GEMINI_REASONING_EFFORTS),
@@ -255,6 +262,8 @@ class Settings:
             audit_api_port=int(os.environ.get("AUDIT_API_PORT", "8080")),
             audit_web_app_url=os.environ.get("AUDIT_WEB_APP_URL", "").rstrip("/"),
             bot_reply_enabled=os.environ.get("BOT_REPLY_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
+            checkin_enabled=os.environ.get("CHECKIN_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"},
+            checkin_delete_after_seconds=int(os.environ.get("CHECKIN_DELETE_AFTER_SECONDS", "300")),
             bot_owner_user_id=_optional_strict_positive_int(
                 os.environ.get("BOT_OWNER_USER_ID"), "BOT_OWNER_USER_ID"
             ),

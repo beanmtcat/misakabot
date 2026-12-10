@@ -227,6 +227,17 @@ class AiogramGateway:
                 )
             else:
                 logger.info("temporary_notice_deleted chat_id=%s message_id=%s", chat_id, message_id)
+            if completed:
+                try:
+                    _ = self.repository.invalidate_group_message(
+                        chat_id, message_id, "deleted", datetime.now(timezone.utc).isoformat()
+                    )
+                except Exception:
+                    logger.debug(
+                        "gateway.invalidate_scheduled_deleted_group_message_failed chat_id=%s message_id=%s",
+                        chat_id,
+                        message_id,
+                    )
             self.repository.complete_message_deletion(chat_id, message_id, claimed_until)
             return completed
         except Exception:
