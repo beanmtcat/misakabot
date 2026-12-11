@@ -95,8 +95,10 @@ class ToxicCheckinUnitTests(unittest.TestCase):
 
     def test_fortune_pool_contains_requested_themes_and_valid_html(self) -> None:
         yi_values = {item.yi for item in TOXIC_FORTUNES}
-        for required in ("加班", "离婚", "出殡"):
+        for required in ("加班", "离婚"):
             self.assertIn(required, yi_values)
+        # Removed on request: funeral jokes read as too harsh for the group.
+        self.assertNotIn("出殡", yi_values)
 
         for idx, fortune in enumerate(TOXIC_FORTUNES):
             rendered_html, rendered_plain = ToxicCheckinService._render_first_checkin("2026-12-11", fortune)

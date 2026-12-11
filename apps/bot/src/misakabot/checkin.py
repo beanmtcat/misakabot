@@ -44,7 +44,6 @@ class _DailyCheckinState:
 TOXIC_FORTUNES: tuple[CheckinFortune, ...] = (
     CheckinFortune("加班", "准点下班、幻想调休", "老板刚把你的周末排进了甘特图，签完到赶紧回工位吧。"),
     CheckinFortune("离婚", "查对象手机、翻聊天记录", "民政局今天排队少，建议顺路把婚离了，省得互相折磨。"),
-    CheckinFortune("出殡", "出门看黄历、逞强硬撑", "唢呐已经吹到楼下了，你这精气神挺适合直接躺进去的。"),
     CheckinFortune("删库跑路", "敲 rm -rf 前看路径", "今天手气特别适合在生产环境裸奔，记得千万别留备份。"),
     CheckinFortune("原地社死", "在群里发错图、开会忘关麦", "今天你每张一次嘴，都是群友茶余饭后的经典笑料。"),
     CheckinFortune("裸辞", "查看银行卡余额", "反正干着也是给老板换新车，不如今天直接掀桌子。"),
