@@ -6,9 +6,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.enums import ChatMemberStatus
-from aiogram.methods import GetChatMember
+from aiogram.methods import ApproveChatJoinRequest, GetChatMember
 from aiogram.types import ChatMemberMember, User
 
 from misakabot.gateway import AiogramGateway, is_active_chat_member
@@ -87,6 +87,53 @@ class MemberLookupRetryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bot.get_chat_member.await_count, 2)
         sleep.assert_awaited_once_with(0.0)
+
+    async def test_approve_join_request_retries_transient_network_error(self) -> None:
+        bot = Mock()
+        method = ApproveChatJoinRequest(chat_id=-100123, user_id=42)
+        bot.approve_chat_join_request = AsyncMock(
+            side_effect=[TelegramNetworkError(method, "HTTP Client says - ClientOSError:"), True]
+        )
+        gateway = AiogramGateway(bot, Mock())
+        gateway._APPROVE_JOIN_RETRY_DELAYS_SECONDS = (0.0,)
+
+        with patch("misakabot.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+            await gateway.approve_join_request(-100123, 42)
+
+        self.assertEqual(bot.approve_chat_join_request.await_count, 2)
+        sleep.assert_awaited_once_with(0.0)
+
+    async def test_approve_join_request_does_not_retry_bad_request(self) -> None:
+        bot = Mock()
+        method = ApproveChatJoinRequest(chat_id=-100123, user_id=42)
+        bot.approve_chat_join_request = AsyncMock(
+            side_effect=TelegramBadRequest(method, "Bad Request: USER_ALREADY_PARTICIPANT")
+        )
+        gateway = AiogramGateway(bot, Mock())
+        gateway._APPROVE_JOIN_RETRY_DELAYS_SECONDS = (0.0, 0.0)
+
+        with patch("misakabot.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+            with self.assertRaises(TelegramBadRequest):
+                await gateway.approve_join_request(-100123, 42)
+
+        self.assertEqual(bot.approve_chat_join_request.await_count, 1)
+        sleep.assert_not_awaited()
+
+    async def test_approve_join_request_raises_after_exhausting_retries(self) -> None:
+        bot = Mock()
+        method = ApproveChatJoinRequest(chat_id=-100123, user_id=42)
+        bot.approve_chat_join_request = AsyncMock(
+            side_effect=TelegramNetworkError(method, "HTTP Client says - ClientOSError:")
+        )
+        gateway = AiogramGateway(bot, Mock())
+        gateway._APPROVE_JOIN_RETRY_DELAYS_SECONDS = (0.0, 0.0)
+
+        with patch("misakabot.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+            with self.assertRaises(TelegramNetworkError):
+                await gateway.approve_join_request(-100123, 42)
+
+        self.assertEqual(bot.approve_chat_join_request.await_count, 3)
+        self.assertEqual(sleep.await_count, 2)
 
 
 class GroupChallengeDisplayTests(unittest.IsolatedAsyncioTestCase):

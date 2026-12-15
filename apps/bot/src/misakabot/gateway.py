@@ -59,6 +59,8 @@ class AiogramGateway:
     _WEBHOOK_UPDATE_RETENTION_DAYS: int = 7
     _ABANDONED_WEBHOOK_LEASE_RETENTION_DAYS: int = 1
     _MEMBER_LOOKUP_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.25, 0.75, 1.5)
+    _APPROVE_JOIN_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.25, 0.75, 1.5)
+    _APPROVE_JOIN_REQUEST_TIMEOUT_SECONDS: int = 15
 
     def __init__(
         self,
@@ -378,7 +380,40 @@ class AiogramGateway:
         )
 
     async def approve_join_request(self, chat_id: int, user_id: int) -> None:
-        _ = await self.bot.approve_chat_join_request(chat_id, user_id)
+        """Approve a join request with short retries for transient proxy/Telegram faults.
+
+        BadRequest/Forbidden responses (including ``USER_ALREADY_PARTICIPANT`` if an
+        earlier attempt succeeded before the connection dropped) are not retried here
+        so ``OnboardingService.verify_token`` handles them idempotently right away.
+        """
+        delays = self._APPROVE_JOIN_RETRY_DELAYS_SECONDS
+        for attempt in range(len(delays) + 1):
+            try:
+                _ = await self.bot.approve_chat_join_request(
+                    chat_id,
+                    user_id,
+                    request_timeout=self._APPROVE_JOIN_REQUEST_TIMEOUT_SECONDS,
+                )
+                return
+            except TelegramRetryAfter as error:
+                if attempt >= len(delays):
+                    raise
+                delay = min(max(float(error.retry_after), delays[attempt]), 5.0)
+                reason = str(error)
+            except (TelegramNetworkError, TelegramServerError) as error:
+                if attempt >= len(delays):
+                    raise
+                delay = delays[attempt]
+                reason = str(error)
+            logger.warning(
+                "telegram.approve_join_request_retry chat_id=%s user_id=%s attempt=%s delay=%.2f reason=%s",
+                chat_id,
+                user_id,
+                attempt + 1,
+                delay,
+                reason,
+            )
+            await asyncio.sleep(delay)
 
     async def decline_join_request(self, chat_id: int, user_id: int) -> None:
         _ = await self.bot.decline_chat_join_request(chat_id, user_id)

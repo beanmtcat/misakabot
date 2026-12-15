@@ -26,11 +26,11 @@ class JoinGuardMode(StrEnum):
 
 @dataclass(frozen=True)
 class JoinGuardPolicy:
-    burst_per_minute: int = 10
-    burst_per_five_minutes: int = 25
+    burst_per_minute: int = 30
+    burst_per_five_minutes: int = 100
     suspicious_name_minimum: int = 6
     suspicious_name_ratio: float = 0.70
-    lockdown_per_five_minutes: int = 100
+    lockdown_per_five_minutes: int = 300
     quiet_minutes: int = 120
     repeat_cooldown_hours: int = 24
     stale_request_minutes: int = 5

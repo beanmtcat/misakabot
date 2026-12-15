@@ -96,9 +96,9 @@ class SettingsTests(unittest.TestCase):
     def test_join_guard_defaults_keep_defense_until_two_quiet_hours(self) -> None:
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:token"}, clear=True):
             settings = Settings.from_environment()
-        self.assertEqual(settings.join_guard_burst_per_minute, 10)
-        self.assertEqual(settings.join_guard_burst_per_five_minutes, 25)
-        self.assertEqual(settings.join_guard_lockdown_per_five_minutes, 100)
+        self.assertEqual(settings.join_guard_burst_per_minute, 30)
+        self.assertEqual(settings.join_guard_burst_per_five_minutes, 100)
+        self.assertEqual(settings.join_guard_lockdown_per_five_minutes, 300)
         self.assertEqual(settings.join_guard_quiet_minutes, 120)
         self.assertEqual(settings.join_guard_repeat_cooldown_hours, 24)
 

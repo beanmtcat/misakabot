@@ -104,9 +104,9 @@ class Settings:
     secondary_verification_ttl_minutes: int = 2
     secondary_verification_ban_hours: int = 1
     secondary_verification_show_username: bool = True
-    join_guard_burst_per_minute: int = 10
-    join_guard_burst_per_five_minutes: int = 25
-    join_guard_lockdown_per_five_minutes: int = 100
+    join_guard_burst_per_minute: int = 30
+    join_guard_burst_per_five_minutes: int = 100
+    join_guard_lockdown_per_five_minutes: int = 300
     join_guard_quiet_minutes: int = 120
     join_guard_repeat_cooldown_hours: int = 24
     audit_api_host: str = "127.0.0.1"
@@ -247,12 +247,12 @@ class Settings:
             secondary_verification_show_username=os.environ.get(
                 "SECONDARY_VERIFICATION_SHOW_USERNAME", "true"
             ).lower() in {"1", "true", "yes", "on"},
-            join_guard_burst_per_minute=int(os.environ.get("JOIN_GUARD_BURST_PER_MINUTE", "10")),
+            join_guard_burst_per_minute=int(os.environ.get("JOIN_GUARD_BURST_PER_MINUTE", "30")),
             join_guard_burst_per_five_minutes=int(
-                os.environ.get("JOIN_GUARD_BURST_PER_FIVE_MINUTES", "25")
+                os.environ.get("JOIN_GUARD_BURST_PER_FIVE_MINUTES", "100")
             ),
             join_guard_lockdown_per_five_minutes=int(
-                os.environ.get("JOIN_GUARD_LOCKDOWN_PER_FIVE_MINUTES", "100")
+                os.environ.get("JOIN_GUARD_LOCKDOWN_PER_FIVE_MINUTES", "300")
             ),
             join_guard_quiet_minutes=int(os.environ.get("JOIN_GUARD_QUIET_MINUTES", "120")),
             join_guard_repeat_cooldown_hours=int(
