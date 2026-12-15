@@ -28,7 +28,7 @@ class JoinGuardMode(StrEnum):
 class JoinGuardPolicy:
     burst_per_minute: int = 30
     burst_per_five_minutes: int = 100
-    suspicious_name_minimum: int = 6
+    suspicious_name_minimum: int = 30
     suspicious_name_ratio: float = 0.70
     lockdown_per_five_minutes: int = 300
     quiet_minutes: int = 120
@@ -126,7 +126,7 @@ class JoinGuard:
             mode is JoinGuardMode.LOCKDOWN
             or (mode is JoinGuardMode.HIGH and suspicious_name)
         )
-        if automatic_mode and continuing_attack and not stale:
+        if automatic_mode and continuing_attack and not stale and not recent_rejection:
             defense_until = current + timedelta(minutes=self.policy.quiet_minutes)
             last_attack_at = current
         if stale:

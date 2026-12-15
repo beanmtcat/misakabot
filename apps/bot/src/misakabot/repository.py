@@ -3742,12 +3742,16 @@ class AuditRepository:
         with closing(self._connect()) as connection:
             rows = connection.execute(
                 """
-                SELECT COALESCE(display_name,'') FROM join_request_events
+                SELECT user_id, COALESCE(display_name,'') FROM join_request_events
                 WHERE chat_id=%s AND requested_at >= %s AND requested_at <= %s
+                ORDER BY requested_at ASC
                 """,
                 (chat_id, since, until),
             ).fetchall()
-        return [str(row[0]) for row in rows]
+        latest_by_user: dict[str, str] = {}
+        for row in rows:
+            latest_by_user[str(row[0])] = str(row[1])
+        return list(latest_by_user.values())
 
     def has_recent_rejected_join_request(
         self, chat_id: int, user_id: int, since: str

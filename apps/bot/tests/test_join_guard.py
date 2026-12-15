@@ -128,6 +128,39 @@ class JoinGuardTests(unittest.TestCase):
         self.assertEqual(decision.mode, JoinGuardMode.PERMANENT_LOCKDOWN)
         self.assertTrue(decision.reject)
 
+    def test_default_policy_uses_relaxed_suspicious_name_minimum(self) -> None:
+        policy = JoinGuardPolicy()
+        self.assertEqual(policy.burst_per_minute, 30)
+        self.assertEqual(policy.burst_per_five_minutes, 100)
+        self.assertEqual(policy.suspicious_name_minimum, 30)
+        self.assertEqual(policy.lockdown_per_five_minutes, 300)
+
+    def test_single_user_rapid_retries_count_once_and_never_trigger_high_defense(self) -> None:
+        # One single ASCII-named user clicking Join 6 times in 1 minute must still count as 1 user.
+        decision = None
+        for offset in range(6):
+            ts = self.now + timedelta(seconds=offset * 5)
+            decision = self.guard.evaluate(self.request(8517772087, "Alex", ts), ts)
+        assert decision is not None
+        self.assertEqual(decision.one_minute_count, 1)
+        self.assertEqual(decision.five_minute_count, 1)
+        self.assertEqual(decision.mode, JoinGuardMode.NORMAL)
+        self.assertFalse(decision.reject)
+
+    def test_repeat_cooldown_retry_does_not_extend_high_defense_window(self) -> None:
+        for user_id, name in enumerate(("durham", "metcalf", "simpson"), start=1):
+            self.guard.evaluate(self.request(user_id, name), self.now)
+        _, initial_until = self.guard.status(-100123, self.now)
+
+        retry_at = self.now + timedelta(minutes=90)
+        decision = self.guard.evaluate(self.request(3, "simpson", retry_at), retry_at)
+        mode, after_until = self.guard.status(-100123, retry_at)
+
+        self.assertTrue(decision.reject)
+        self.assertEqual(decision.reason, "repeat_cooldown")
+        self.assertEqual(mode, JoinGuardMode.HIGH)
+        self.assertEqual(after_until, initial_until)
+
 
 if __name__ == "__main__":
     unittest.main()
