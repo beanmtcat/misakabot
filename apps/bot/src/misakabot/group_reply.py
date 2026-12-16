@@ -24,9 +24,6 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 BOT_WAKE_WORDS = ("猫猫",)
-# Acknowledges a check-in silenced by the cooldown or daily cap without a group message.
-# Must be one of Telegram's allowed reaction emoji (🙄 is not).
-CHECKIN_SUPPRESSED_REACTION = "🥱"
 AdminChecker = Callable[[int, int], Awaitable[bool]]
 MessageDeletionScheduler = Callable[[int, int, int], Awaitable[None]]
 
@@ -113,7 +110,7 @@ class GroupReplyService:
         timezone_name: str = "Asia/Shanghai",
         checkin_service: ToxicCheckinService | None = None,
         checkin_enabled: bool = True,
-        checkin_delete_after_seconds: int = 300,
+        checkin_delete_after_seconds: int = 0,
         schedule_message_deletion: MessageDeletionScheduler | None = None,
     ) -> None:
         self.bot: Bot = bot
@@ -214,33 +211,20 @@ class GroupReplyService:
                 logger.debug("group_reply.typing_indicator_failed", exc_info=True)
             await asyncio.sleep(4)
 
-    async def _schedule_checkin_message_deletion(self, chat_id: int, message_id: int) -> None:
-        if self.checkin_delete_after_seconds <= 0 or self.schedule_message_deletion is None:
-            return
-        try:
-            await self.schedule_message_deletion(chat_id, message_id, self.checkin_delete_after_seconds)
-        except Exception:
-            logger.warning(
-                "group_reply.checkin_delete_schedule_failed chat_id=%s message_id=%s delay_seconds=%s",
-                chat_id,
-                message_id,
-                self.checkin_delete_after_seconds,
-                exc_info=True,
-            )
-
-    async def _react_to_suppressed_checkin(self, message: Message) -> None:
+    async def _react_to_checkin(self, message: Message, emoji: str) -> None:
         try:
             _ = await self.bot.set_message_reaction(
                 message.chat.id,
                 message.message_id,
-                reaction=[ReactionTypeEmoji(emoji=CHECKIN_SUPPRESSED_REACTION)],
+                reaction=[ReactionTypeEmoji(emoji=emoji)],
             )
         except Exception:
-            # Groups may disable reactions; a missing reaction must not break check-in.
+            # Groups may disable reactions; a missing reaction must not break message handling.
             logger.info(
-                "group_reply.checkin_reaction_failed chat_id=%s message_id=%s",
+                "group_reply.checkin_reaction_failed chat_id=%s message_id=%s emoji=%s",
                 message.chat.id,
                 message.message_id,
+                emoji,
                 exc_info=True,
             )
 
@@ -255,59 +239,14 @@ class GroupReplyService:
         )
         if not outcome.handled:
             return False
-        if outcome.html is None or outcome.plain is None:
-            await self._react_to_suppressed_checkin(message)
-            await self._schedule_checkin_message_deletion(message.chat.id, message.message_id)
-            logger.info(
-                "group_reply.checkin_suppressed chat_id=%s message_id=%s user_id=%s",
-                message.chat.id,
-                message.message_id,
-                message.from_user.id,
-            )
-            return True
-        if can_send_telegram_html(outcome.html):
-            try:
-                sent = await message.reply(outcome.html, parse_mode=ParseMode.HTML)
-            except TelegramBadRequest:
-                logger.warning(
-                    "group_reply.checkin_html_fallback chat_id=%s message_id=%s",
-                    message.chat.id,
-                    message.message_id,
-                    exc_info=True,
-                )
-                sent = await message.reply(outcome.plain)
-        else:
-            sent = await message.reply(outcome.plain)
-        await self._schedule_checkin_message_deletion(message.chat.id, message.message_id)
-        await self._schedule_checkin_message_deletion(message.chat.id, sent.message_id)
-        try:
-            now = datetime.now(timezone.utc).isoformat()
-            if self.bot_user_id is not None:
-                self.repository.upsert_group_message(
-                    chat_id=message.chat.id,
-                    message_id=sent.message_id,
-                    user_id=self.bot_user_id,
-                    display_name=self.bot_username or "Bot",
-                    username=self.bot_username,
-                    is_bot=True,
-                    text=outcome.plain,
-                    reply_to_message_id=message.message_id,
-                    sent_at=now,
-                    now=now,
-                )
-        except Exception:
-            logger.exception(
-                "group_reply.checkin_log_failed chat_id=%s message_id=%s user_id=%s",
-                message.chat.id,
-                message.message_id,
-                message.from_user.id,
-            )
+        if outcome.reaction_emoji:
+            await self._react_to_checkin(message, outcome.reaction_emoji)
         logger.info(
-            "group_reply.checkin_sent chat_id=%s message_id=%s user_id=%s repeat=%s",
+            "group_reply.checkin_reacted chat_id=%s message_id=%s user_id=%s emoji=%s",
             message.chat.id,
             message.message_id,
             message.from_user.id,
-            outcome.is_repeat,
+            outcome.reaction_emoji,
         )
         return True
 

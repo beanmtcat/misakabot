@@ -170,7 +170,7 @@ class SettingsTests(unittest.TestCase):
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:token"}, clear=True):
             defaults = Settings.from_environment()
         self.assertTrue(defaults.checkin_enabled)
-        self.assertEqual(defaults.checkin_delete_after_seconds, 300)
+        self.assertEqual(defaults.checkin_delete_after_seconds, 0)
 
         for raw, expected in (("true", True), ("1", True), ("yes", True), ("on", True), ("false", False), ("0", False)):
             with self.subTest(checkin_enabled=raw), patch.dict(

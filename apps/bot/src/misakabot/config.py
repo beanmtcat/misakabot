@@ -114,7 +114,7 @@ class Settings:
     audit_web_app_url: str = ""
     bot_reply_enabled: bool = True
     checkin_enabled: bool = True
-    checkin_delete_after_seconds: int = 300
+    checkin_delete_after_seconds: int = 0
     bot_owner_user_id: int | None = None
     bot_owner_display_name: str = "猫子"
     log_level: str = "INFO"
@@ -263,7 +263,7 @@ class Settings:
             audit_web_app_url=os.environ.get("AUDIT_WEB_APP_URL", "").rstrip("/"),
             bot_reply_enabled=os.environ.get("BOT_REPLY_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
             checkin_enabled=os.environ.get("CHECKIN_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"},
-            checkin_delete_after_seconds=int(os.environ.get("CHECKIN_DELETE_AFTER_SECONDS", "300")),
+            checkin_delete_after_seconds=int(os.environ.get("CHECKIN_DELETE_AFTER_SECONDS", "0")),
             bot_owner_user_id=_optional_strict_positive_int(
                 os.environ.get("BOT_OWNER_USER_ID"), "BOT_OWNER_USER_ID"
             ),

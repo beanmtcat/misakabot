@@ -26,7 +26,7 @@ def build_dispatcher(
     bot_username: str | None = None,
     timezone_name: str = "Asia/Shanghai",
     checkin_enabled: bool = True,
-    checkin_delete_after_seconds: int = 300,
+    checkin_delete_after_seconds: int = 0,
 ) -> Dispatcher:
     admin = AdminActions(service.gateway, onboarding.repository, admin_user_ids)
     replies = GroupReplyService(
