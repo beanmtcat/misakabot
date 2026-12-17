@@ -98,6 +98,11 @@ class OnboardingService:
         detail = str(error).casefold()
         return "user_already_participant" in detail or "user already participant" in detail
 
+    @staticmethod
+    def _is_hide_requester_missing_error(error: Exception) -> bool:
+        """Telegram reports this when a join request is gone (e.g. approved before a dropped reply)."""
+        return "hide_requester_missing" in str(error).casefold()
+
     def __init__(
         self,
         repository: AuditRepository,
@@ -574,7 +579,8 @@ class OnboardingService:
             else:
                 raise ValueError(f"unknown verification flow: {verification_flow}")
         except Exception as error:
-            if self._is_already_group_member_error(error):
+            already_joined = self._is_already_group_member_error(error)
+            if already_joined:
                 # An administrator approved the same request between Turnstile
                 # completion and this API call.  Approval is idempotently complete;
                 # continue with stage two instead of rolling the member backwards.
@@ -583,7 +589,34 @@ class OnboardingService:
                     chat_id,
                     user_id,
                 )
-            else:
+            elif self._is_hide_requester_missing_error(error):
+                # A retry after a dropped response can return HIDE_REQUESTER_MISSING even
+                # though Telegram already approved the first attempt. Verify actual
+                # membership once; a failed lookup must never be treated as joined.
+                try:
+                    already_joined = await self.gateway.is_group_member(chat_id, user_id)
+                except Exception as lookup_error:
+                    logger.warning(
+                        "onboarding.approval_missing_requester_lookup_failed chat_id=%s user_id=%s reason=%s",
+                        chat_id,
+                        user_id,
+                        lookup_error,
+                    )
+                    already_joined = False
+                else:
+                    if already_joined:
+                        logger.info(
+                            "onboarding.approval_already_completed_after_missing_requester chat_id=%s user_id=%s",
+                            chat_id,
+                            user_id,
+                        )
+                    else:
+                        logger.info(
+                            "onboarding.approval_missing_requester_not_member chat_id=%s user_id=%s",
+                            chat_id,
+                            user_id,
+                        )
+            if not already_joined:
                 logger.exception("onboarding.approval_failed chat_id=%s user_id=%s", chat_id, user_id)
                 retry_expiry = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
                 self.repository.reset_verification_after_approval_failure(

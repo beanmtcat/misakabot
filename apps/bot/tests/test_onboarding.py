@@ -292,6 +292,91 @@ class OnboardingServiceTests(unittest.TestCase):
             OnboardingState.SECONDARY_VERIFICATION_PENDING,
         )
 
+    def test_first_stage_continues_on_hide_requester_missing_when_user_already_joined(self) -> None:
+        pending = asyncio.run(self.service.start(self.request))
+        token = parse_qs(urlparse(pending.callback_data or "").query)["session"][0]
+        self.gateway.group_members.add((self.request.chat_id, self.request.user_id))
+
+        with patch.object(
+            self.gateway,
+            "approve_join_request",
+            new=AsyncMock(side_effect=RuntimeError("Telegram server says - Bad Request: HIDE_REQUESTER_MISSING")),
+        ), patch.object(
+            self.repository,
+            "reset_verification_after_approval_failure",
+            wraps=self.repository.reset_verification_after_approval_failure,
+        ) as reset_spy, self.assertLogs("misakabot.onboarding", level="INFO") as logs:
+            outcome = asyncio.run(self.service.verify_token(token, self.request.user_id))
+
+        self.assertTrue(outcome.accepted)
+        self.assertEqual(outcome.state, OnboardingState.SECONDARY_VERIFICATION_PENDING)
+        self.assertIn("第一阶段验证通过", outcome.reason)
+        self.assertEqual(len(self.gateway.group_challenges), 1)
+        self.assertEqual(
+            self.repository.onboarding_state(self.request.chat_id, self.request.user_id),
+            OnboardingState.SECONDARY_VERIFICATION_PENDING,
+        )
+        reset_spy.assert_not_called()
+        self.assertTrue(
+            any("approval_already_completed_after_missing_requester" in line for line in logs.output)
+        )
+
+    def test_first_stage_fails_on_hide_requester_missing_when_not_member(self) -> None:
+        pending = asyncio.run(self.service.start(self.request))
+        token = parse_qs(urlparse(pending.callback_data or "").query)["session"][0]
+
+        with patch.object(
+            self.gateway,
+            "approve_join_request",
+            new=AsyncMock(side_effect=RuntimeError("Bad Request: hide_requester_missing")),
+        ), patch.object(
+            self.repository,
+            "reset_verification_after_approval_failure",
+            wraps=self.repository.reset_verification_after_approval_failure,
+        ) as reset_spy, self.assertLogs("misakabot.onboarding", level="INFO") as logs:
+            outcome = asyncio.run(self.service.verify_token(token, self.request.user_id))
+
+        self.assertFalse(outcome.accepted)
+        self.assertEqual(outcome.state, OnboardingState.VERIFICATION_PENDING)
+        self.assertEqual(outcome.reason, "自动放行失败，请重新申请入群")
+        self.assertEqual(self.gateway.group_challenges, [])
+        self.assertEqual(
+            self.repository.onboarding_state(self.request.chat_id, self.request.user_id),
+            OnboardingState.VERIFICATION_PENDING,
+        )
+        reset_spy.assert_called_once()
+        self.assertTrue(any("approval_missing_requester_not_member" in line for line in logs.output))
+
+    def test_first_stage_fails_on_hide_requester_missing_when_membership_lookup_fails(self) -> None:
+        pending = asyncio.run(self.service.start(self.request))
+        token = parse_qs(urlparse(pending.callback_data or "").query)["session"][0]
+
+        with patch.object(
+            self.gateway,
+            "approve_join_request",
+            new=AsyncMock(side_effect=RuntimeError("Bad Request: HIDE_REQUESTER_MISSING")),
+        ), patch.object(
+            self.gateway,
+            "is_group_member",
+            new=AsyncMock(side_effect=RuntimeError("network timeout")),
+        ), patch.object(
+            self.repository,
+            "reset_verification_after_approval_failure",
+            wraps=self.repository.reset_verification_after_approval_failure,
+        ) as reset_spy, self.assertLogs("misakabot.onboarding", level="WARNING") as logs:
+            outcome = asyncio.run(self.service.verify_token(token, self.request.user_id))
+
+        self.assertFalse(outcome.accepted)
+        self.assertEqual(outcome.state, OnboardingState.VERIFICATION_PENDING)
+        self.assertEqual(outcome.reason, "自动放行失败，请重新申请入群")
+        self.assertEqual(self.gateway.group_challenges, [])
+        self.assertEqual(
+            self.repository.onboarding_state(self.request.chat_id, self.request.user_id),
+            OnboardingState.VERIFICATION_PENDING,
+        )
+        reset_spy.assert_called_once()
+        self.assertTrue(any("approval_missing_requester_lookup_failed" in line for line in logs.output))
+
     def test_only_the_requesting_account_can_use_its_token(self) -> None:
         pending = asyncio.run(self.service.start(self.request))
         token = parse_qs(urlparse(pending.callback_data or "").query)["session"][0]
