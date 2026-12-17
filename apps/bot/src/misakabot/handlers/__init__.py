@@ -27,6 +27,7 @@ def build_dispatcher(
     timezone_name: str = "Asia/Shanghai",
     checkin_enabled: bool = True,
     checkin_delete_after_seconds: int = 0,
+    owner_user_id: int | None = None,
 ) -> Dispatcher:
     admin = AdminActions(service.gateway, onboarding.repository, admin_user_ids)
     replies = GroupReplyService(
@@ -37,6 +38,9 @@ def build_dispatcher(
         checkin_enabled=checkin_enabled,
         checkin_delete_after_seconds=checkin_delete_after_seconds,
         schedule_message_deletion=getattr(service.gateway, "schedule_message_deletion", None),
+        owner_user_id=owner_user_id,
+        restrict_member=getattr(service.gateway, "restrict_member", None),
+        release_member=getattr(service.gateway, "release_member", None),
     )
     dispatcher = Dispatcher()
     # Commands and service messages must precede the catch-all moderation handler.

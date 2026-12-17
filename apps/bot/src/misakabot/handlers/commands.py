@@ -10,6 +10,7 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
+from ..domain import OnboardingState
 from ..group_reply import GroupReplyService
 from ..join_guard import JoinGuardMode
 from ..onboarding import OnboardingService
@@ -234,6 +235,51 @@ def build_command_router(
         _ = await callback.answer("已解除封禁。")
 
     _ = router.callback_query.register(unban_member_button, F.data.startswith("admin_unban:"))
+
+    async def unmute_member_button(callback: CallbackQuery) -> None:
+        if callback.message is None:
+            return
+        if not isinstance(callback.message, Message):
+            _ = await callback.answer("原管理消息已不可访问。", show_alert=True)
+            return
+        chat_id = callback.message.chat.id
+        if chat_id not in allowed_group_ids or not await is_authorized_admin(
+            chat_id, callback.from_user.id
+        ):
+            _ = await callback.answer("无管理员权限。", show_alert=True)
+            return
+        raw_target = (callback.data or "").removeprefix("admin_unmute:")
+        if not raw_target.isdigit():
+            _ = await callback.answer("解除禁言请求无效。", show_alert=True)
+            return
+        target_user_id = int(raw_target)
+        if onboarding.repository.onboarding_state(chat_id, target_user_id) is OnboardingState.SECONDARY_VERIFICATION_PENDING:
+            _ = await callback.answer("该用户仍在二次验证中，请使用验证卡片上的「通过 / 拒绝」。", show_alert=True)
+            return
+        try:
+            await service.gateway.release_member(chat_id, target_user_id)
+        except Exception:
+            logger.exception(
+                "admin_unmute.failed chat_id=%s actor_user_id=%s target_user_id=%s",
+                chat_id,
+                callback.from_user.id,
+                target_user_id,
+            )
+            _ = await callback.answer("解除禁言失败，请检查 Bot 权限或稍后重试。", show_alert=True)
+            return
+        logger.warning(
+            "admin_unmute.completed chat_id=%s actor_user_id=%s target_user_id=%s",
+            chat_id,
+            callback.from_user.id,
+            target_user_id,
+        )
+        try:
+            _ = await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            logger.debug("admin_unmute.clear_markup_failed chat_id=%s message_id=%s", chat_id, callback.message.message_id)
+        _ = await callback.answer("已解除禁言。")
+
+    _ = router.callback_query.register(unmute_member_button, F.data.startswith("admin_unmute:"))
 
     async def my_memory_command(message: Message) -> None:
         if (

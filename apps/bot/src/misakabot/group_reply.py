@@ -17,6 +17,7 @@ from .domain import ReplyRequest
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
 from .memory_command import MemoryCommandService, might_be_memory_command
+from .owner_moderation import MemberReleaser, MemberRestrictor, OwnerModerationService
 from .repository import AuditRepository
 from .telegram_format import can_send_telegram_html
 
@@ -112,6 +113,10 @@ class GroupReplyService:
         checkin_enabled: bool = True,
         checkin_delete_after_seconds: int = 0,
         schedule_message_deletion: MessageDeletionScheduler | None = None,
+        owner_user_id: int | None = None,
+        restrict_member: MemberRestrictor | None = None,
+        release_member: MemberReleaser | None = None,
+        owner_moderation_service: OwnerModerationService | None = None,
     ) -> None:
         self.bot: Bot = bot
         self.repository: AuditRepository = repository
@@ -126,24 +131,39 @@ class GroupReplyService:
         self.checkin_service: ToxicCheckinService = (
             checkin_service if checkin_service is not None else ToxicCheckinService(timezone_name=timezone_name)
         )
-        if memory_command_service is not None:
-            self.memory_command_service: MemoryCommandService | None = memory_command_service
-        elif client is not None and hasattr(client, "bundle"):
+        pydantic_bundle = None
+        if client is not None and hasattr(client, "bundle"):
             from .pydantic_chat import PydanticGroupReplyClient
 
             if isinstance(client, PydanticGroupReplyClient):
-                self.memory_command_service = MemoryCommandService(
-                    client.bundle,
-                    repository,
-                    is_authorized_admin,
-                    bot_user_id=bot_user_id,
-                    bot_username=bot_username,
-                    total_budget_seconds=15.0,
-                )
-            else:
-                self.memory_command_service = None
+                pydantic_bundle = client.bundle
+        if memory_command_service is not None:
+            self.memory_command_service: MemoryCommandService | None = memory_command_service
+        elif pydantic_bundle is not None:
+            self.memory_command_service = MemoryCommandService(
+                pydantic_bundle,
+                repository,
+                is_authorized_admin,
+                bot_user_id=bot_user_id,
+                bot_username=bot_username,
+                total_budget_seconds=15.0,
+            )
         else:
             self.memory_command_service = None
+        if owner_moderation_service is not None:
+            self.owner_moderation_service: OwnerModerationService | None = owner_moderation_service
+        elif owner_user_id is not None and (restrict_member is not None or release_member is not None):
+            self.owner_moderation_service = OwnerModerationService(
+                repository=repository,
+                owner_user_id=owner_user_id,
+                bot_user_id=bot_user_id,
+                is_authorized_admin=is_authorized_admin,
+                restrict_member=restrict_member,
+                release_member=release_member,
+                bundle=pydantic_bundle,
+            )
+        else:
+            self.owner_moderation_service = None
 
     async def handle_memory_request(
         self, message: Message, action: str, content: str | None = None
@@ -272,6 +292,21 @@ class GroupReplyService:
         if memory_request is not None:
             await self.handle_memory_request(message, *memory_request)
             return
+        if self.owner_moderation_service is not None:
+            mod_reply = await self.owner_moderation_service.try_handle(message, user_message)
+            if mod_reply is not None:
+                try:
+                    _ = await message.reply(
+                        mod_reply.text_html,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=mod_reply.reply_markup,
+                    )
+                except TelegramBadRequest:
+                    _ = await message.reply(
+                        mod_reply.text_plain,
+                        reply_markup=mod_reply.reply_markup,
+                    )
+                return
         if self.memory_command_service is not None and (
             self.memory_command_service.has_active_clarification(message.chat.id, message.from_user.id)
             or might_be_memory_command(user_message)
