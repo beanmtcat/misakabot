@@ -10,11 +10,14 @@ from unittest.mock import AsyncMock, Mock
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import SendMessage, SetMessageReaction
-from aiogram.types import Message, ReactionTypeEmoji, Update, User
+from aiogram.methods import RestrictChatMember, SendMessage
+from aiogram.types import Message, Update, User
 
 from misakabot.checkin import (
-    CHECKIN_REACTION_EMOJI,
+    CHECKIN_MUTE_FAILED_REPLY,
+    CHECKIN_MUTE_MAX_MINUTES,
+    CHECKIN_MUTE_MIN_MINUTES,
+    CHECKIN_TAUNTS,
     ToxicCheckinService,
     is_checkin_trigger,
 )
@@ -68,16 +71,35 @@ class CheckinUnitTests(unittest.TestCase):
             with self.subTest(no_match=text):
                 self.assertFalse(is_checkin_trigger(text, bot_username="TestBot"))
 
-    def test_service_returns_yawn_reaction_only(self) -> None:
+    def test_service_returns_random_mute_and_taunt(self) -> None:
         svc = ToxicCheckinService()
-        outcome = svc.handle_message(-100, 42, "签到", bot_username="TestBot")
-        self.assertTrue(outcome.handled)
-        self.assertEqual(outcome.reaction_emoji, CHECKIN_REACTION_EMOJI)
-        self.assertEqual(outcome.reaction_emoji, "🥱")
+        for _ in range(200):
+            outcome = svc.handle_message(-100, 42, "签到", bot_username="TestBot")
+            self.assertTrue(outcome.handled)
+            assert outcome.mute_minutes is not None and outcome.reply_text is not None
+            self.assertGreaterEqual(outcome.mute_minutes, CHECKIN_MUTE_MIN_MINUTES)
+            self.assertLessEqual(outcome.mute_minutes, CHECKIN_MUTE_MAX_MINUTES)
+            self.assertIn(f"{outcome.mute_minutes}", outcome.reply_text)
+        self.assertEqual((CHECKIN_MUTE_MIN_MINUTES, CHECKIN_MUTE_MAX_MINUTES), (1, 30))
+        # Out-of-range picks are clamped
+        self.assertEqual(ToxicCheckinService(mute_minutes_picker=lambda: 99).handle_message(
+            -100, 42, "签到").mute_minutes, 30)
+        self.assertEqual(ToxicCheckinService(mute_minutes_picker=lambda: 0).handle_message(
+            -100, 42, "签到").mute_minutes, 1)
+        fixed = ToxicCheckinService(mute_minutes_picker=lambda: 7, taunt_picker=lambda t: t[0])
+        self.assertEqual(fixed.handle_message(-100, 42, "签到").reply_text, "签到成功，喜提禁言 7 分钟。")
 
         ignored = svc.handle_message(-100, 42, "昨天忘记签到了", bot_username="TestBot")
         self.assertFalse(ignored.handled)
-        self.assertIsNone(ignored.reaction_emoji)
+        self.assertIsNone(ignored.mute_minutes)
+        self.assertIsNone(ignored.reply_text)
+
+    def test_every_taunt_mentions_minutes(self) -> None:
+        self.assertGreaterEqual(len(CHECKIN_TAUNTS), 5)
+        for template in CHECKIN_TAUNTS:
+            with self.subTest(template=template):
+                self.assertIn("{minutes}", template)
+                self.assertIn("13", template.format(minutes=13))
 
 
 class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -91,7 +113,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         self._next_sent_message_id = 500
 
         def _fake_session_call(*args: object, **kwargs: object) -> Message | bool:
-            if len(args) >= 2 and isinstance(args[1], SetMessageReaction):
+            if len(args) >= 2 and isinstance(args[1], RestrictChatMember):
                 return True
             self._next_sent_message_id += 1
             return Message(
@@ -156,7 +178,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
         await target.feed_update(self.bot, update)  # type: ignore[union-attr]
 
-    async def test_checkin_triggers_only_react_with_yawn_without_reply_llm_or_deletion(self) -> None:
+    async def test_checkin_triggers_mute_then_taunt_without_llm_or_deletion(self) -> None:
         for mid, text, uid in (
             (10, "签到", 42),
             (11, "猫猫 签到", 42),
@@ -167,21 +189,30 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.reply.assert_not_awaited()
         methods = [call.args[1] for call in self.session.await_args_list]
-        self.assertEqual(len(methods), 4)
-        for expected_mid, method in zip((10, 11, 12, 13), methods):
-            self.assertIsInstance(method, SetMessageReaction)
-            self.assertEqual(method.chat_id, -100)
-            self.assertEqual(method.message_id, expected_mid)
-            self.assertEqual(method.reaction, [ReactionTypeEmoji(emoji="🥱")])
-        # Never sends any text reply and never schedules deletion of the trigger message
-        self.assertFalse(any(isinstance(m, SendMessage) for m in methods))
+        self.assertEqual(len(methods), 8)
+        for idx, (expected_mid, expected_uid) in enumerate(((10, 42), (11, 42), (12, 43), (13, 44))):
+            restrict, reply = methods[2 * idx], methods[2 * idx + 1]
+            self.assertIsInstance(restrict, RestrictChatMember)
+            self.assertEqual(restrict.chat_id, -100)
+            self.assertEqual(restrict.user_id, expected_uid)
+            self.assertFalse(restrict.permissions.can_send_messages)
+            assert isinstance(restrict.until_date, datetime)
+            remaining = (restrict.until_date - datetime.now(timezone.utc)).total_seconds()
+            self.assertGreater(remaining, 50)
+            self.assertLessEqual(remaining, 30 * 60 + 5)
+            minutes = round(remaining / 60)
+            self.assertIsInstance(reply, SendMessage)
+            self.assertEqual(reply.chat_id, -100)
+            self.assertEqual(reply.reply_parameters.message_id, expected_mid)
+            self.assertIn(str(minutes), reply.text)
+        # Never schedules deletion of the trigger message
         self.assertEqual(self.repository.query_all("SELECT * FROM scheduled_message_deletions"), [])
 
-        # Casual mention of "签到" and disallowed group get no reaction and no reply
+        # Casual mention of "签到" and disallowed group get no mute and no reply
         await self._feed("昨天忘记签到了", user_id=45, message_id=14)
         await self._feed("签到", chat_id=-999, user_id=46, message_id=15)
         self.client.reply.assert_not_awaited()
-        self.assertEqual(len(self.session.await_args_list), 4)
+        self.assertEqual(len(self.session.await_args_list), 8)
 
     async def test_checkin_disabled_treats_triggers_as_normal_messages(self) -> None:
         disabled_dispatcher = build_dispatcher(
@@ -206,7 +237,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.session.await_args_list[0].args[1], SendMessage)
         self.assertEqual(self.session.await_args_list[0].args[1].text, "LLM 回答")
 
-    async def test_checkin_reacts_even_when_bot_reply_client_is_disabled(self) -> None:
+    async def test_checkin_works_even_when_bot_reply_client_is_disabled(self) -> None:
         no_llm_dispatcher = build_dispatcher(
             self.bot,
             self.service,
@@ -220,24 +251,24 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
             checkin_delete_after_seconds=300,
         )
         await self._feed("签到", dispatcher=no_llm_dispatcher, user_id=60, message_id=30)
-        self.assertEqual(len(self.session.await_args_list), 1)
-        method = self.session.await_args_list[0].args[1]
-        self.assertIsInstance(method, SetMessageReaction)
-        self.assertEqual(method.reaction, [ReactionTypeEmoji(emoji="🥱")])
+        self.assertEqual(len(self.session.await_args_list), 2)
+        self.assertIsInstance(self.session.await_args_list[0].args[1], RestrictChatMember)
+        self.assertIsInstance(self.session.await_args_list[1].args[1], SendMessage)
         # Even if legacy checkin_delete_after_seconds is set, original message is NOT deleted
         self.assertEqual(self.repository.query_all("SELECT * FROM scheduled_message_deletions"), [])
 
-    async def test_reaction_failure_logs_without_raising_or_invoking_llm(self) -> None:
-        bot = Mock()
-        bot.set_message_reaction = AsyncMock(side_effect=RuntimeError("reactions disabled"))
+    async def test_reply_failure_logs_without_raising_or_invoking_llm(self) -> None:
+        restrict = AsyncMock()
         service = GroupReplyService(
-            bot=bot,
+            bot=Mock(),
             repository=self.repository,
             client=self.client,
             bot_user_id=self.bot.id,
             bot_username="TestBot",
             knowledge_group_ids=frozenset(),
             checkin_enabled=True,
+            checkin_service=ToxicCheckinService(mute_minutes_picker=lambda: 5),
+            restrict_member=restrict,
         )
         msg = Mock()
         msg.chat.id = -100
@@ -245,12 +276,51 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         msg.text = "猫猫 签到"
         msg.caption = None
         msg.from_user = Mock(id=55, full_name="Alice", username="alice")
+        msg.reply = AsyncMock(side_effect=RuntimeError("cannot send"))
+
+        with self.assertLogs("misakabot.group_reply", level="INFO") as logs:
+            await service.handle(msg)
+
+        restrict.assert_awaited_once_with(-100, 55, 5)
+        msg.reply.assert_awaited_once()
+        self.assertIn("5", msg.reply.await_args.args[0])
+        self.client.reply.assert_not_awaited()
+        self.assertTrue(any("checkin_reply_failed" in line for line in logs.output))
+
+
+class CheckinMuteFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mute_failure_rolls_eyes_instead_of_taunting(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repository = AuditRepository(Path(directory.name) / "m.sqlite3")
+        repository.initialize()
+        bot = Mock()
+        restrict = AsyncMock(side_effect=RuntimeError("can't restrict admin"))
+        client = AsyncMock(spec=KimiCodingGroupReplyClient)
+        service = GroupReplyService(
+            bot=bot,
+            repository=repository,
+            client=client,
+            bot_user_id=1,
+            bot_username="TestBot",
+            knowledge_group_ids=frozenset(),
+            checkin_enabled=True,
+            checkin_service=ToxicCheckinService(mute_minutes_picker=lambda: 7),
+            restrict_member=restrict,
+        )
+        msg = Mock()
+        msg.chat.id = -100
+        msg.message_id = 78
+        msg.text = "签到"
+        msg.caption = None
+        msg.from_user = Mock(id=56, full_name="Bob", username="bob")
         msg.reply = AsyncMock()
 
         with self.assertLogs("misakabot.group_reply", level="INFO") as logs:
             await service.handle(msg)
 
-        bot.set_message_reaction.assert_awaited_once()
-        msg.reply.assert_not_awaited()
-        self.client.reply.assert_not_awaited()
-        self.assertTrue(any("checkin_reaction_failed" in line for line in logs.output))
+        restrict.assert_awaited_once_with(-100, 56, 7)
+        msg.reply.assert_awaited_once_with(CHECKIN_MUTE_FAILED_REPLY)
+        self.assertEqual(CHECKIN_MUTE_FAILED_REPLY, "🙄")
+        client.reply.assert_not_awaited()
+        self.assertTrue(any("checkin_mute_failed" in line for line in logs.output))

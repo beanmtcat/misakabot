@@ -1,8 +1,10 @@
-"""Minimalist reaction-only check-in handling for allowed Telegram groups."""
+"""Check-in handling for allowed Telegram groups: random short mute plus a taunting reply."""
 
 from __future__ import annotations
 
+import random
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 _WAKE_PREFIX_RE = re.compile(r"^\s*猫猫\s*[，,：:！!?？~～\s]*")
@@ -10,13 +12,35 @@ _TRAILING_PUNCT = " \t\r\n!！?？.。~～,，·…、;；:："
 _PLAIN_CHECKIN_WORDS = frozenset({"签到", "打卡"})
 _SLASH_CHECKIN_COMMANDS = frozenset({"签到", "checkin"})
 
-CHECKIN_REACTION_EMOJI: str = "🥱"
+CHECKIN_MUTE_MIN_MINUTES: int = 1
+CHECKIN_MUTE_MAX_MINUTES: int = 30
+
+# Sent when the mute could not be applied (admins/owner, or missing rights).
+# Telegram's reaction whitelist has no 🙄, so this goes out as a text reply.
+CHECKIN_MUTE_FAILED_REPLY: str = "🙄"
+
+# Every template must contain ``{minutes}``.
+CHECKIN_TAUNTS: tuple[str, ...] = (
+    "签到成功，喜提禁言 {minutes} 分钟。",
+    "签到成功！奖励：闭嘴 {minutes} 分钟。",
+    "又来签到？行，赏你 {minutes} 分钟小黑屋。",
+    "签到积分没有，禁言 {minutes} 分钟倒是管够。",
+    "恭喜抽中「安静 {minutes} 分钟」体验卡，不用谢。",
+    "签到这么积极，上班怎么没见你这么准时？禁言 {minutes} 分钟。",
+    "本猫已阅，打卡无效，禁言 {minutes} 分钟生效。",
+    "签到人数 +1，群聊噪音 -{minutes} 分钟。",
+    "这里不发积分，只发禁言。你的那份：{minutes} 分钟。",
+    "刷存在感失败，获得 {minutes} 分钟冷静期。",
+    "签到成功～系统奖励：沉默是金 × {minutes} 分钟。",
+    "打卡机已坏，改用禁言 {minutes} 分钟代替。",
+)
 
 
 @dataclass(frozen=True)
 class CheckinOutcome:
     handled: bool
-    reaction_emoji: str | None = None
+    mute_minutes: int | None = None
+    reply_text: str | None = None
 
 
 def is_checkin_trigger(text: str, *, bot_username: str | None = None) -> bool:
@@ -50,16 +74,20 @@ def is_checkin_trigger(text: str, *, bot_username: str | None = None) -> bool:
 
 
 class ToxicCheckinService:
-    """Respond to group check-in spam with a silent reaction emoji only."""
+    """Respond to group check-in spam with a random 1-30 minute mute and a taunting reply."""
 
     def __init__(
         self,
         *,
         timezone_name: str = "Asia/Shanghai",
-        reaction_emoji: str = CHECKIN_REACTION_EMOJI,
+        mute_minutes_picker: Callable[[], int] | None = None,
+        taunt_picker: Callable[[tuple[str, ...]], str] | None = None,
     ) -> None:
         self._timezone_name: str = timezone_name
-        self._reaction_emoji: str = reaction_emoji
+        self._pick_taunt: Callable[[tuple[str, ...]], str] = taunt_picker or random.choice
+        self._pick_mute_minutes: Callable[[], int] = mute_minutes_picker or (
+            lambda: random.randint(CHECKIN_MUTE_MIN_MINUTES, CHECKIN_MUTE_MAX_MINUTES)
+        )
 
     def handle_message(
         self,
@@ -72,4 +100,6 @@ class ToxicCheckinService:
         _ = chat_id, user_id
         if not is_checkin_trigger(text, bot_username=bot_username):
             return CheckinOutcome(handled=False)
-        return CheckinOutcome(handled=True, reaction_emoji=self._reaction_emoji)
+        minutes = max(CHECKIN_MUTE_MIN_MINUTES, min(CHECKIN_MUTE_MAX_MINUTES, self._pick_mute_minutes()))
+        reply_text = self._pick_taunt(CHECKIN_TAUNTS).format(minutes=minutes)
+        return CheckinOutcome(handled=True, mute_minutes=minutes, reply_text=reply_text)

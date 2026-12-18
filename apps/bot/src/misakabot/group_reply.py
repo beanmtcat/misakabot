@@ -10,9 +10,9 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReactionTypeEmoji
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .checkin import ToxicCheckinService
+from .checkin import CHECKIN_MUTE_FAILED_REPLY, ToxicCheckinService
 from .domain import ReplyRequest
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
@@ -126,6 +126,7 @@ class GroupReplyService:
         self.knowledge_group_ids: frozenset[int] = knowledge_group_ids
         self.is_authorized_admin: AdminChecker | None = is_authorized_admin
         self.checkin_enabled: bool = checkin_enabled
+        self.restrict_member: MemberRestrictor | None = restrict_member
         self.checkin_delete_after_seconds: int = checkin_delete_after_seconds
         self.schedule_message_deletion: MessageDeletionScheduler | None = schedule_message_deletion
         self.checkin_service: ToxicCheckinService = (
@@ -231,22 +232,34 @@ class GroupReplyService:
                 logger.debug("group_reply.typing_indicator_failed", exc_info=True)
             await asyncio.sleep(4)
 
-    async def _react_to_checkin(self, message: Message, emoji: str) -> None:
+    async def _reply_to_checkin(self, message: Message, text: str) -> None:
         try:
-            _ = await self.bot.set_message_reaction(
-                message.chat.id,
-                message.message_id,
-                reaction=[ReactionTypeEmoji(emoji=emoji)],
-            )
+            _ = await message.reply(text)
         except Exception:
-            # Groups may disable reactions; a missing reaction must not break message handling.
             logger.info(
-                "group_reply.checkin_reaction_failed chat_id=%s message_id=%s emoji=%s",
+                "group_reply.checkin_reply_failed chat_id=%s message_id=%s",
                 message.chat.id,
                 message.message_id,
-                emoji,
                 exc_info=True,
             )
+
+    async def _mute_checkin_user(self, message: Message, user_id: int, minutes: int) -> bool:
+        restrictor = self.restrict_member
+        if restrictor is None:
+            return False
+        try:
+            await restrictor(message.chat.id, user_id, minutes)
+        except Exception:
+            # Admins/owner cannot be restricted, or the bot may lack rights; never break handling.
+            logger.info(
+                "group_reply.checkin_mute_failed chat_id=%s user_id=%s minutes=%s",
+                message.chat.id,
+                user_id,
+                minutes,
+                exc_info=True,
+            )
+            return False
+        return True
 
     async def _try_handle_checkin(self, message: Message) -> bool:
         if not self.checkin_enabled or message.from_user is None:
@@ -259,14 +272,21 @@ class GroupReplyService:
         )
         if not outcome.handled:
             return False
-        if outcome.reaction_emoji:
-            await self._react_to_checkin(message, outcome.reaction_emoji)
+        muted = False
+        if outcome.mute_minutes:
+            muted = await self._mute_checkin_user(message, message.from_user.id, outcome.mute_minutes)
+        # Taunt only when the mute actually landed; otherwise (admins/owner, no rights) just roll eyes.
+        if muted and outcome.reply_text:
+            await self._reply_to_checkin(message, outcome.reply_text)
+        elif not muted:
+            await self._reply_to_checkin(message, CHECKIN_MUTE_FAILED_REPLY)
         logger.info(
-            "group_reply.checkin_reacted chat_id=%s message_id=%s user_id=%s emoji=%s",
+            "group_reply.checkin_handled chat_id=%s message_id=%s user_id=%s mute_minutes=%s muted=%s",
             message.chat.id,
             message.message_id,
             message.from_user.id,
-            outcome.reaction_emoji,
+            outcome.mute_minutes,
+            muted,
         )
         return True
 
