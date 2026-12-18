@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, Mock
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import RestrictChatMember, SendMessage
-from aiogram.types import Message, Update, User
+from aiogram.types import Message, ReactionTypeEmoji, Update, User
 
 from misakabot.checkin import (
-    CHECKIN_MUTE_FAILED_REPLY,
+    CHECKIN_MUTE_FAILED_REACTION,
     CHECKIN_MUTE_MAX_MINUTES,
     CHECKIN_MUTE_MIN_MINUTES,
     CHECKIN_TAUNTS,
@@ -295,6 +295,7 @@ class CheckinMuteFailureTests(unittest.IsolatedAsyncioTestCase):
         repository = AuditRepository(Path(directory.name) / "m.sqlite3")
         repository.initialize()
         bot = Mock()
+        bot.set_message_reaction = AsyncMock(return_value=True)
         restrict = AsyncMock(side_effect=RuntimeError("can't restrict admin"))
         client = AsyncMock(spec=KimiCodingGroupReplyClient)
         service = GroupReplyService(
@@ -320,7 +321,43 @@ class CheckinMuteFailureTests(unittest.IsolatedAsyncioTestCase):
             await service.handle(msg)
 
         restrict.assert_awaited_once_with(-100, 56, 7)
-        msg.reply.assert_awaited_once_with(CHECKIN_MUTE_FAILED_REPLY)
-        self.assertEqual(CHECKIN_MUTE_FAILED_REPLY, "🙄")
+        msg.reply.assert_not_awaited()
+        bot.set_message_reaction.assert_awaited_once_with(
+            -100, 78, reaction=[ReactionTypeEmoji(emoji=CHECKIN_MUTE_FAILED_REACTION)]
+        )
+        self.assertEqual(CHECKIN_MUTE_FAILED_REACTION, "🤨")
+
+    async def test_mute_and_reaction_failure_still_handles_quietly(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repository = AuditRepository(Path(directory.name) / "r.sqlite3")
+        repository.initialize()
+        bot = Mock()
+        bot.set_message_reaction = AsyncMock(side_effect=RuntimeError("reactions disabled"))
+        client = AsyncMock(spec=KimiCodingGroupReplyClient)
+        service = GroupReplyService(
+            bot=bot,
+            repository=repository,
+            client=client,
+            bot_user_id=1,
+            bot_username="TestBot",
+            knowledge_group_ids=frozenset(),
+            checkin_enabled=True,
+            restrict_member=AsyncMock(side_effect=RuntimeError("admin")),
+        )
+        msg = Mock()
+        msg.chat.id = -100
+        msg.message_id = 79
+        msg.text = "签到"
+        msg.caption = None
+        msg.from_user = Mock(id=57, full_name="Carol", username="carol")
+        msg.reply = AsyncMock()
+
+        with self.assertLogs("misakabot.group_reply", level="INFO") as logs:
+            await service.handle(msg)
+
+        msg.reply.assert_not_awaited()
+        client.reply.assert_not_awaited()
+        self.assertTrue(any("checkin_reaction_failed" in line for line in logs.output))
         client.reply.assert_not_awaited()
         self.assertTrue(any("checkin_mute_failed" in line for line in logs.output))

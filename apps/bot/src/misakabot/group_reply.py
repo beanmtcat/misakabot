@@ -10,9 +10,9 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReactionTypeEmoji
 
-from .checkin import CHECKIN_MUTE_FAILED_REPLY, ToxicCheckinService
+from .checkin import CHECKIN_MUTE_FAILED_REACTION, ToxicCheckinService
 from .domain import ReplyRequest
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
@@ -243,6 +243,23 @@ class GroupReplyService:
                 exc_info=True,
             )
 
+    async def _react_to_checkin(self, message: Message, emoji: str) -> None:
+        try:
+            _ = await self.bot.set_message_reaction(
+                message.chat.id,
+                message.message_id,
+                reaction=[ReactionTypeEmoji(emoji=emoji)],
+            )
+        except Exception:
+            # Groups may disable reactions; a missing reaction must not break message handling.
+            logger.info(
+                "group_reply.checkin_reaction_failed chat_id=%s message_id=%s emoji=%s",
+                message.chat.id,
+                message.message_id,
+                emoji,
+                exc_info=True,
+            )
+
     async def _mute_checkin_user(self, message: Message, user_id: int, minutes: int) -> bool:
         restrictor = self.restrict_member
         if restrictor is None:
@@ -275,11 +292,12 @@ class GroupReplyService:
         muted = False
         if outcome.mute_minutes:
             muted = await self._mute_checkin_user(message, message.from_user.id, outcome.mute_minutes)
-        # Taunt only when the mute actually landed; otherwise (admins/owner, no rights) just roll eyes.
+        # Taunt only when the mute actually landed; otherwise (admins/owner, no rights)
+        # silently react with an eye-roll on their message.
         if muted and outcome.reply_text:
             await self._reply_to_checkin(message, outcome.reply_text)
         elif not muted:
-            await self._reply_to_checkin(message, CHECKIN_MUTE_FAILED_REPLY)
+            await self._react_to_checkin(message, CHECKIN_MUTE_FAILED_REACTION)
         logger.info(
             "group_reply.checkin_handled chat_id=%s message_id=%s user_id=%s mute_minutes=%s muted=%s",
             message.chat.id,

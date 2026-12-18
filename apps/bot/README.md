@@ -246,7 +246,7 @@ GROUP_MEMORY_AUTO_CONFIRM=true    # 默认 true：后台提取的无害群公共
 MODERATION_BACKEND=legacy         # 独立灰度审核 Pydantic AI 后端
 BOT_OWNER_USER_ID=                # 可选：按 Telegram 数字 user_id 绑定聊天主人身份（留空禁用，不默认使用 ADMIN_USER_IDS）
 BOT_OWNER_DISPLAY_NAME=猫子       # 可选：主人对外显示称呼（默认“猫子”）；仅影响聊天关系，不增加管理/审核/记忆权限
-CHECKIN_ENABLED=true              # 签到回应总开关（默认 true，与 BOT_REPLY_ENABLED 互相独立；签到者随机禁言 1–30 分钟并回复一句随机嘲讽（含禁言分钟数），不删消息；需机器人有禁言权限，管理员等禁言失败时回复 🙄；关闭后按普通消息处理）
+CHECKIN_ENABLED=true              # 签到回应总开关（默认 true，与 BOT_REPLY_ENABLED 互相独立；签到者随机禁言 1–30 分钟并回复一句随机嘲讽（含禁言分钟数），不删消息；需机器人有禁言权限，管理员等禁言失败时在其消息上贴 🤨 表情（Telegram 机器人表情不支持 🙄）；关闭后按普通消息处理）
 CHECKIN_DELETE_AFTER_SECONDS=0    # 兼容保留配置（默认 0，范围 0..86400；签到现已不发文字回复且不删除原消息）
 ```
 

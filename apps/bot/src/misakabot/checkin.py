@@ -15,9 +15,10 @@ _SLASH_CHECKIN_COMMANDS = frozenset({"签到", "checkin"})
 CHECKIN_MUTE_MIN_MINUTES: int = 1
 CHECKIN_MUTE_MAX_MINUTES: int = 30
 
-# Sent when the mute could not be applied (admins/owner, or missing rights).
-# Telegram's reaction whitelist has no 🙄, so this goes out as a text reply.
-CHECKIN_MUTE_FAILED_REPLY: str = "🙄"
+# Reaction put on the check-in message when the mute could not be applied
+# (admins/owner, or missing rights). Telegram's bot reaction whitelist has no 🙄;
+# 🤨 is the closest "eye-roll" it allows.
+CHECKIN_MUTE_FAILED_REACTION: str = "🤨"
 
 # Every template must contain ``{minutes}``.
 CHECKIN_TAUNTS: tuple[str, ...] = (
