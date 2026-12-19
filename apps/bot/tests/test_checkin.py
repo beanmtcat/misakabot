@@ -80,10 +80,10 @@ class CheckinUnitTests(unittest.TestCase):
             self.assertGreaterEqual(outcome.mute_minutes, CHECKIN_MUTE_MIN_MINUTES)
             self.assertLessEqual(outcome.mute_minutes, CHECKIN_MUTE_MAX_MINUTES)
             self.assertIn(f"{outcome.mute_minutes}", outcome.reply_text)
-        self.assertEqual((CHECKIN_MUTE_MIN_MINUTES, CHECKIN_MUTE_MAX_MINUTES), (1, 30))
+        self.assertEqual((CHECKIN_MUTE_MIN_MINUTES, CHECKIN_MUTE_MAX_MINUTES), (1, 10))
         # Out-of-range picks are clamped
         self.assertEqual(ToxicCheckinService(mute_minutes_picker=lambda: 99).handle_message(
-            -100, 42, "签到").mute_minutes, 30)
+            -100, 42, "签到").mute_minutes, 10)
         self.assertEqual(ToxicCheckinService(mute_minutes_picker=lambda: 0).handle_message(
             -100, 42, "签到").mute_minutes, 1)
         fixed = ToxicCheckinService(mute_minutes_picker=lambda: 7, taunt_picker=lambda t: t[0])
@@ -199,7 +199,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
             assert isinstance(restrict.until_date, datetime)
             remaining = (restrict.until_date - datetime.now(timezone.utc)).total_seconds()
             self.assertGreater(remaining, 50)
-            self.assertLessEqual(remaining, 30 * 60 + 5)
+            self.assertLessEqual(remaining, 10 * 60 + 5)
             minutes = round(remaining / 60)
             self.assertIsInstance(reply, SendMessage)
             self.assertEqual(reply.chat_id, -100)

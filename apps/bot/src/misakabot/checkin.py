@@ -13,7 +13,7 @@ _PLAIN_CHECKIN_WORDS = frozenset({"签到", "打卡"})
 _SLASH_CHECKIN_COMMANDS = frozenset({"签到", "checkin"})
 
 CHECKIN_MUTE_MIN_MINUTES: int = 1
-CHECKIN_MUTE_MAX_MINUTES: int = 30
+CHECKIN_MUTE_MAX_MINUTES: int = 10
 
 # Reaction put on the check-in message when the mute could not be applied
 # (admins/owner, or missing rights). Telegram's bot reaction whitelist has no 🙄;
@@ -75,7 +75,7 @@ def is_checkin_trigger(text: str, *, bot_username: str | None = None) -> bool:
 
 
 class ToxicCheckinService:
-    """Respond to group check-in spam with a random 1-30 minute mute and a taunting reply."""
+    """Respond to group check-in spam with a random 1-10 minute mute and a taunting reply."""
 
     def __init__(
         self,
