@@ -105,6 +105,28 @@ class ReasoningEffortTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await bundle.aclose()
 
+    async def test_gemini_helium_model_and_minimal_effort(self) -> None:
+        from misakabot.ai_models import build_chat_model_bundle
+
+        with patch.dict(os.environ, {
+            **self.BASE_ENV,
+            "LLM_MODE": "gemini",
+            "GEMINI_API_KEY": "test-key",
+            "GEMINI_MODEL": "gemini-helium",
+            "GEMINI_REASONING_EFFORT": "minimal",
+            "CHAT_BACKEND": "pydantic_ai",
+        }, clear=True):
+            settings = Settings.from_environment()
+        self.assertEqual(settings.gemini_model, "gemini-helium")
+        self.assertEqual(settings.gemini_reasoning_effort, "minimal")
+        bundle = build_chat_model_bundle(settings)
+        try:
+            self.assertEqual(bundle.provider_name, "gemini")
+            self.assertEqual(bundle.model_name, "gemini-helium")
+            self.assertEqual(bundle.model_settings.get("thinking") if bundle.model_settings else None, "minimal")
+        finally:
+            await bundle.aclose()
+
     def test_unset_keeps_provider_default(self) -> None:
         with patch.dict(os.environ, self.BASE_ENV, clear=True):
             settings = Settings.from_environment()
