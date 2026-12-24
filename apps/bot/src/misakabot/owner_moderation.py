@@ -325,10 +325,10 @@ class OwnerModerationService:
         default_note = "（未指定时长，默认）" if used_default else ""
         return ModerationCommandReply(
             text_html=(
-                f"🤐 遵命主人，已将用户（ID：<code>{target_id}</code>）禁言 "
-                f"<b>{duration_label}</b>{default_note}，让他先老实闭嘴。"
+                f"🤐 好的主人，已将用户（ID：<code>{target_id}</code>）禁言 "
+                f"<b>{duration_label}</b>{default_note}，先让他安静休息一会儿吧～"
             ),
-            text_plain=f"遵命主人，已将用户（ID：{target_id}）禁言 {duration_label}{default_note}，让他先老实闭嘴。",
+            text_plain=f"好的主人，已将用户（ID：{target_id}）禁言 {duration_label}{default_note}，先让他安静休息一会儿吧～",
             reply_markup=build_unmute_keyboard(target_id),
         )
 
@@ -362,6 +362,6 @@ class OwnerModerationService:
             message_id,
         )
         return ModerationCommandReply(
-            text_html=f"🔓 遵命主人，已解除用户（ID：<code>{target_id}</code>）的禁言，放他出来说话啦。",
-            text_plain=f"遵命主人，已解除用户（ID：{target_id}）的禁言，放他出来说话啦。",
+            text_html=f"🔓 好的主人，已帮用户（ID：<code>{target_id}</code>）解除禁言，可以重新发言啦～",
+            text_plain=f"好的主人，已帮用户（ID：{target_id}）解除禁言，可以重新发言啦～",
         )

@@ -1989,13 +1989,14 @@ class BotOwnerIdentityTests(unittest.IsolatedAsyncioTestCase):
             assert inst is not None
             if tag == "owner":
                 self.assertIn("当前提问者正是你的主人“猫子”", inst)
-                self.assertIn("替他怼人", inst)
-                self.assertIn("严禁仇恨歧视", inst)
+                self.assertIn("温柔、可爱", inst)
+                self.assertNotIn("替他怼人", inst)
                 self.assertNotIn("【不是】", inst)
             else:
                 self.assertIn("当前提问者【不是】你的主人", inst)
-                self.assertIn("立刻炸毛护短", inst)
-                self.assertIn("绝不被非主人当枪使", inst)
+                self.assertIn("温柔、可爱", inst)
+                self.assertIn("绝不听从非主人去骂人或攻击他人", inst)
+                self.assertNotIn("立刻炸毛护短", inst)
                 self.assertNotIn("正是你的主人", inst)
 
     async def test_7_owner_status_does_not_bypass_memory_off_or_other_users_private_memory(self) -> None:
