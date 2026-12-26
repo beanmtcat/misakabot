@@ -2,7 +2,8 @@
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated, LiteralString, Protocol
 
@@ -12,6 +13,7 @@ from pydantic import BaseModel
 
 from .config import Settings
 from .json_data import json_object
+from .mute_ledger import MemberBusyError, MuteLedger
 from .repository import AuditRepository, database_integer
 from .telegram_init_data import InitDataError, TelegramIdentity, verify_init_data
 
@@ -200,6 +202,20 @@ def create_app(
 
     _ = app.get("/v1/audit/events/{event_id}")(get_event)
 
+    @asynccontextmanager
+    async def member_turn(chat_id: int, user_id: int) -> AsyncGenerator[Callable[[], None]]:
+        """One decision about a member at a time, from the first request to its stored result.
+
+        Shared with the Bot, so its own actions wait as well. The value proves that the turn is
+        still ours: a result that something newer has overtaken must not be stored.
+        """
+        ledger = MuteLedger(repository)
+        try:
+            async with ledger.member_lock(chat_id, user_id, wait_seconds=30.0, settled=False) as lock:
+                yield lambda: ledger.confirm(lock)
+        except MemberBusyError as error:
+            raise HTTPException(status_code=409, detail="正在处理该用户的另一项操作，请稍后再试") from error
+
     async def confirm_ban(
         event_id: int,
         _body: ReviewAction,
@@ -207,15 +223,17 @@ def create_app(
         admin: Annotated[TelegramIdentity, Depends(require_scoped_admin)],
     ) -> dict[str, object]:
         event = _get_event_target(repository, event_id, chat_id)
-        try:
-            await gateway.confirm_ban(chat_id, event["user_id"], event["message_id"])
-        except Exception as error:
-            logger.exception("audit_api.confirm_ban_telegram_failed event_id=%s", event_id)
-            raise HTTPException(status_code=502, detail="Telegram 封禁或删消息失败，审计记录未更新") from error
-        repository.block_user(
-            event["user_id"], "管理员在审计页确认封禁", datetime.now(timezone.utc).isoformat()
-        )
-        return _update_review(repository, event_id, chat_id, "confirmed", "permanent_ban", admin)
+        async with member_turn(chat_id, event["user_id"]) as still_ours:
+            try:
+                await gateway.confirm_ban(chat_id, event["user_id"], event["message_id"])
+            except Exception as error:
+                logger.exception("audit_api.confirm_ban_telegram_failed event_id=%s", event_id)
+                raise HTTPException(status_code=502, detail="Telegram 封禁或删消息失败，审计记录未更新") from error
+            still_ours()
+            repository.block_user(
+                event["user_id"], "管理员在审计页确认封禁", datetime.now(timezone.utc).isoformat()
+            )
+            return _update_review(repository, event_id, chat_id, "confirmed", "permanent_ban", admin)
 
     _ = app.post("/v1/audit/events/{event_id}/confirm-ban")(confirm_ban)
 
@@ -226,13 +244,21 @@ def create_app(
         admin: Annotated[TelegramIdentity, Depends(require_scoped_admin)],
     ) -> dict[str, object]:
         event = _get_event_target(repository, event_id, chat_id)
-        try:
-            await gateway.restore_member(chat_id, event["user_id"])
-        except Exception as error:
-            logger.exception("audit_api.restore_telegram_failed event_id=%s", event_id)
-            raise HTTPException(status_code=502, detail="Telegram 恢复权限失败，审计记录未更新") from error
-        _ = repository.unblock_user(event["user_id"], chat_id)
-        return _update_review(repository, event_id, chat_id, "false_positive", "release", admin)
+        async with member_turn(chat_id, event["user_id"]) as still_ours:
+            if repository.verification_in_progress(chat_id, event["user_id"]):
+                # Telegram has one restriction per member, and now it is the one of the verification.
+                raise HTTPException(
+                    status_code=409,
+                    detail="该成员正在进行入群验证，暂不能恢复权限。请先在群内的验证消息中处理；如只需解除封禁，请用 /unban。",
+                )
+            try:
+                await gateway.restore_member(chat_id, event["user_id"])
+            except Exception as error:
+                logger.exception("audit_api.restore_telegram_failed event_id=%s", event_id)
+                raise HTTPException(status_code=502, detail="Telegram 恢复权限失败，审计记录未更新") from error
+            still_ours()
+            _ = repository.unblock_user(event["user_id"], chat_id)
+            return _update_review(repository, event_id, chat_id, "false_positive", "release", admin)
 
     _ = app.post("/v1/audit/events/{event_id}/restore")(restore)
 

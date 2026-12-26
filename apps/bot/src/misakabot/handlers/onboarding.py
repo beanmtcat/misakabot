@@ -142,12 +142,18 @@ def build_onboarding_router(
     async def receive_group_vps_challenge(callback: CallbackQuery) -> None:
         if not callback.data:
             return
+        chat_id = callback.message.chat.id if callback.message is not None else None
+        if chat_id is None or chat_id not in allowed_group_ids:
+            # The question stays as it is, for when the group is served again.
+            _ = await callback.answer(OnboardingService.GROUP_NOT_SERVED_TEXT, show_alert=True)
+            return
         # Only the bound member can answer, so the clicker's identity labels the next question.
         outcome = await onboarding.verify_group_challenge(
             callback.data,
             callback.from_user.id,
             username=callback.from_user.username,
             display_name=callback.from_user.full_name,
+            chat_id=chat_id,
         )
         logger.info(
             "group_challenge.completed user_id=%s accepted=%s state=%s",

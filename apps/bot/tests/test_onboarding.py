@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -469,7 +470,7 @@ class OnboardingServiceTests(unittest.TestCase):
         )
         self.assertEqual(challenge.state, OnboardingState.PENDING_FIRST_MESSAGE)
 
-        reapplied = asyncio.run(self.service.start(self.request))
+        reapplied = asyncio.run(self.service.start(replace(self.request, requested_at=datetime.now(timezone.utc))))
 
         self.assertEqual(reapplied.state, OnboardingState.VERIFICATION_PENDING)
         self.assertIsNotNone(reapplied.callback_data)
@@ -487,7 +488,7 @@ class OnboardingServiceTests(unittest.TestCase):
         )
 
         self.assertTrue(asyncio.run(self.service.mark_member_departed(-100123, 42, datetime.now(timezone.utc))))
-        reapplied = asyncio.run(self.service.start(self.request))
+        reapplied = asyncio.run(self.service.start(replace(self.request, requested_at=datetime.now(timezone.utc))))
 
         self.assertEqual(reapplied.state, OnboardingState.VERIFICATION_PENDING)
         self.assertEqual(len(self.gateway.verifications), 1)

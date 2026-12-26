@@ -355,12 +355,19 @@ def build_webhook_app(
 
         _ = app.get("/join-verify/", include_in_schema=False)(show_join_verify_page)
 
+        def require_served_group(session_token: str, user_id: int) -> None:
+            """Leave applications alone whose group was taken off the list since the link was sent."""
+            if not onboarding.initial_verification_is_served(session_token, user_id, settings.allowed_group_ids):
+                logger.warning("join_verify.group_not_served user_id=%s", user_id)
+                raise HTTPException(status_code=409, detail=OnboardingService.GROUP_NOT_SERVED_TEXT)
+
         async def check_join_verify_session(submission: JoinVerifySessionCheck) -> dict[str, bool]:
             try:
                 identity = verify_init_data(submission.init_data, settings.telegram_bot_token)
             except InitDataError as error:
                 logger.warning("join_verify.session_invalid_init_data reason=%s", error)
                 raise HTTPException(status_code=401, detail="Telegram 身份校验失败") from error
+            require_served_group(submission.session_token, identity.user_id)
             if not onboarding.has_current_initial_verification(
                 submission.session_token, identity.user_id,
             ):
@@ -378,6 +385,7 @@ def build_webhook_app(
             except InitDataError as error:
                 logger.warning("join_verify.invalid_init_data reason=%s", error)
                 raise HTTPException(status_code=401, detail="Telegram 身份校验失败") from error
+            require_served_group(submission.session_token, identity.user_id)
             remote_ip = request.client.host if request.client else None
             if not await verifier.verify(submission.turnstile_token, remote_ip):
                 outcome = await onboarding.fail_initial_verification(

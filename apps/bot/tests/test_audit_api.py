@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from misakabot.audit_api import _build_group_admin_checker, create_app
 from misakabot.config import Settings
 from misakabot.domain import Action, MessageInput, ReviewStatus
+from misakabot.mute_ledger import MemberBusyError
 from misakabot.normalizer import normalize_message
 from misakabot.repository import AuditRepository
 from misakabot.signals import detect_suspicion
@@ -219,6 +220,38 @@ class AuditApiTests(unittest.TestCase):
         self.assertEqual(stored["reviewed_by_user_id"], 1)
         self.assertIsNotNone(stored["reviewed_at"])
         self.assertTrue(is_blocked)
+
+    def test_restore_takes_its_turn_with_the_bots_own_removals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repository = AuditRepository(Path(directory) / "audit.sqlite3")
+            repository.initialize()
+            incoming = MessageInput(chat_id=-1, message_id=9, user_id=8, text="疑似推广")
+            normalized = normalize_message(incoming.text)
+            event_id = repository.record(
+                incoming, normalized, detect_suspicion(normalized), None,
+                Action.NEEDS_REVIEW, ReviewStatus.PENDING,
+            )
+            repository.block_user(8, "test", "2026-12-26T00:00:00+00:00")
+            seen: list[tuple[int, bool]] = []
+
+            class Gateway:
+                async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None:
+                    raise AssertionError
+
+                async def restore_member(self, chat_id: int, user_id: int) -> None:
+                    leases = repository.query_all(
+                        "SELECT 1 AS found FROM member_action_leases WHERE chat_id=%s AND user_id=%s", (chat_id, user_id))
+                    seen.append((len(leases), repository.is_user_blocked(user_id)))
+
+            client = TestClient(create_app(
+                self._settings(Path(repository.database_path)), repository, moderation_gateway=Gateway()))
+            url = f"/v1/audit/events/{event_id}/restore?chat_id=-1"
+            headers = {"X-Telegram-Init-Data": signed_init_data("123:token", 1)}
+            with patch("misakabot.audit_api.MuteLedger.member_lock", side_effect=MemberBusyError):
+                self.assertEqual(client.post(url, headers=headers, json={}).status_code, 409)
+            self.assertEqual((seen, repository.is_user_blocked(8)), ([], True))
+            self.assertEqual(client.post(url, headers=headers, json={}).status_code, 200)
+            self.assertEqual((seen, repository.is_user_blocked(8)), ([(1, True)], False))
 
     def test_review_action_does_not_update_audit_when_telegram_fails(self) -> None:
         class FailingModerationGateway:

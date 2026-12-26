@@ -46,6 +46,7 @@ class JoinGuardDecision:
     five_minute_count: int
     suspicious_name_ratio: float
     notify_admins: bool
+    revision: int | None = None  # of the stored decision, see ``AuditRepository.application_revision``
 
 
 class JoinGuard:
@@ -70,6 +71,8 @@ class JoinGuard:
             username=request.username,
             invite_link=request.invite_link,
             now=current_iso,
+            user_chat_id=request.user_chat_id,
+            group_title=request.group_title,
         )
 
         minute_names = self.repository.recent_join_request_names(
@@ -147,7 +150,7 @@ class JoinGuard:
             last_attack_at.isoformat() if last_attack_at else None,
             current_iso,
         )
-        self.repository.mark_join_request_event(
+        revision = self.repository.mark_join_request_event(
             request.chat_id,
             request.user_id,
             requested_iso,
@@ -168,6 +171,7 @@ class JoinGuard:
             five_minute_count,
             suspicious_ratio,
             notify,
+            revision,
         )
 
     def set_mode(self, chat_id: int, mode: JoinGuardMode, now: datetime | None = None) -> None:

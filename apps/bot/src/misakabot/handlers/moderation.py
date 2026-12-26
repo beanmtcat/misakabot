@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery
 
 from ..domain import Action, ReviewStatus
+from ..mute_ledger import MemberBusyError, MuteLedger
 from ..service import ModerationService
 from .admin import AdminActions
 
@@ -39,9 +40,26 @@ def build_moderation_router(
             _ = await callback.answer("审核操作无效。", show_alert=True)
             return
 
+        target_user_id = service.repository.moderation_target_user(event_id, chat_id)
+        if decision == "allow" or target_user_id is None:
+            await decide(callback, chat_id, callback.message.message_id, decision, event_id)
+            return
+        try:
+            # From the claim to the stored result, in turn with every other action on this member: a
+            # restore on the audit page or an /unban must not end up between the ban and its record.
+            async with MuteLedger(service.repository).member_lock(
+                chat_id, target_user_id, wait_seconds=10.0, settled=False
+            ):
+                await decide(callback, chat_id, callback.message.message_id, decision, event_id)
+        except MemberBusyError:
+            _ = await callback.answer("正在处理该用户的另一项操作，请稍后再试。", show_alert=True)
+
+    async def decide(
+        callback: CallbackQuery, chat_id: int, review_message_id: int, decision: str, event_id: int
+    ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         target = service.repository.claim_moderation_review(
-            event_id, chat_id, now, review_message_id=callback.message.message_id
+            event_id, chat_id, now, review_message_id=review_message_id
         )
         if target is None:
             _ = await callback.answer("该审核已处理或不再待审核。", show_alert=True)
@@ -132,16 +150,16 @@ def build_moderation_router(
         try:
             await service.gateway.replace_moderation_review(
                 chat_id,
-                callback.message.message_id,
+                review_message_id,
                 replacement,
                 target.user_id if decision == "ban" else None,
             )
             if decision == "allow":
-                await service.gateway.schedule_message_deletion(chat_id, callback.message.message_id, 60)
+                await service.gateway.schedule_message_deletion(chat_id, review_message_id, 60)
         except Exception:
             logger.exception(
                 "moderation.review_card_replace_failed event_id=%s chat_id=%s review_message_id=%s",
-                event_id, chat_id, callback.message.message_id,
+                event_id, chat_id, review_message_id,
             )
         _ = await callback.answer(callback_text)
 
