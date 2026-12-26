@@ -50,6 +50,9 @@ PAYMENT_SERVICE_CONTEXT_RE = re.compile(
         r"(?:搞定|代付|代充|代开|开通|充值|付款|支付|付费|渠道|接单)"
     )
 )
+# Put before every address that a message leads to without showing it.
+HIDDEN_LINK_MARK = "[隐藏链接]"
+HIDDEN_LINK_REASON = "含未显示网址的链接：交由语义审核"
 SEMANTIC_REVIEW_REASON = "潜在交易或代办服务：交由语义审核"
 FORCED_FIRST_OBSERVED_REASON = "群内首次可见发言：强制大模型审核"
 PROHIBITED_CATEGORIES: dict[str, tuple[str, ...]] = {
@@ -115,6 +118,9 @@ def detect_suspicion(message: NormalizedMessage, media_type: str | None = None) 
     )
     if requires_semantic_review:
         reasons.append(SEMANTIC_REVIEW_REASON)
+    if HIDDEN_LINK_MARK in message.raw_text:
+        requires_semantic_review = True
+        reasons.append(HIDDEN_LINK_REASON)
     if message.urls or message.mentions:
         score += 2
         reasons.append("外链或联系方式")

@@ -2131,7 +2131,9 @@ class OnboardingService:
             logger.info("onboarding.first_message_started chat_id=%s user_id=%s", chat_id, user_id)
         return is_first_message
 
-    def mark_first_observed_message(self, chat_id: int, user_id: int, timestamp: datetime) -> bool:
+    def mark_first_observed_message(
+        self, chat_id: int, user_id: int, timestamp: datetime, message_id: int | None = None
+    ) -> bool:
         """Return true for the first message this Bot sees from a member in this group.
 
         This deliberately works for existing members as well as members that joined after
@@ -2139,7 +2141,7 @@ class OnboardingService:
         """
         _ = self.mark_first_message(chat_id, user_id, timestamp)
         first_observed = self.repository.mark_first_observed_message(
-            chat_id, user_id, timestamp.isoformat()
+            chat_id, user_id, timestamp.isoformat(), message_id
         )
         if first_observed:
             logger.info("message.first_observed chat_id=%s user_id=%s", chat_id, user_id)

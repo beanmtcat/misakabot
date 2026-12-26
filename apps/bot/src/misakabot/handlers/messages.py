@@ -3,15 +3,17 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
+from typing import cast
 
 from aiogram import Router
-from aiogram.types import Message, Update
+from aiogram.types import Chat, InlineKeyboardMarkup, Message, MessageEntity, Update
 
 from ..domain import Action, MessageInput, ModerationOutcome
 from ..group_reply import GroupReplyService
 from ..lottery import LotteryService, is_lottery_chatter
 from ..onboarding import OnboardingService
 from ..service import ModerationService
+from ..signals import HIDDEN_LINK_MARK
 from .commands import is_management_command
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,118 @@ def review_reason(outcome: ModerationOutcome) -> str:
     return f"规则初筛：{detail or '需要管理员人工判断'}"
 
 
+def _hidden_links(message: Message) -> list[str]:
+    """Addresses behind words or buttons, which the text itself does not show."""
+    text = message.text or message.caption or ""
+    entities = getattr(message, "entities", None) or getattr(message, "caption_entities", None)
+    markup = getattr(message, "reply_markup", None)
+    links = [
+        entity.url for entity in cast("list[MessageEntity]", entities or [])
+        if entity.type == "text_link" and entity.url and not _shows(entity.extract_from(text), entity.url)
+    ]
+    for row in markup.inline_keyboard if isinstance(markup, InlineKeyboardMarkup) else []:
+        links.extend(button.url for button in row if button.url)
+    return list(dict.fromkeys(links))
+
+
+def _shows(words: str, url: str) -> bool:
+    def bare(value: str) -> str:
+        return value.strip().casefold().removeprefix("https://").removeprefix("http://").rstrip("/")
+
+    return bare(words) == bare(url)
+
+
+def _received(
+    service: ModerationService, message: Message, update: Update | None, *, edited: bool, posted_as: Chat | None = None
+) -> MessageInput:
+    """Before the first request: from now on every result about an older text is outdated."""
+    sender = posted_as or message.from_user
+    assert sender is not None
+    text = message.text or message.caption or ""
+    incoming = MessageInput(
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        user_id=sender.id,
+        username=sender.username,
+        display_name=sender.full_name,
+        text="\n".join([text, *(f"{HIDDEN_LINK_MARK} {link}" for link in _hidden_links(message))]).strip("\n"),
+        media_type=message.content_type if message.content_type != "text" else None,
+    )
+    return replace(incoming, revision=service.repository.register_message_revision(
+        incoming, (_edit_time(message) if edited else None) or _as_utc(message.date), edited=edited,
+        update_id=None if update is None else update.update_id,
+    ))
+
+
+async def _send_review_card(service: ModerationService, message: Message, outcome: ModerationOutcome) -> None:
+    if outcome.event_id is None:
+        return
+    try:
+        review_message_id = await service.gateway.send_moderation_review(
+            message.chat.id, message.message_id, outcome.event_id, review_reason(outcome)
+        )
+        registered = service.repository.set_moderation_review_message(
+            outcome.event_id, message.chat.id, review_message_id, expected_version=outcome.content_version,
+        )
+        if not registered:
+            try:
+                await service.gateway.delete_message(message.chat.id, review_message_id)
+            except Exception:
+                logger.info(
+                    "moderation.stale_review_card_cleanup_failed chat_id=%s review_message_id=%s",
+                    message.chat.id, review_message_id,
+                )
+    except Exception:
+        # The audit event remains pending even if Telegram cannot accept the
+        # card, so an administrator can still resolve it from the audit UI.
+        logger.exception(
+            "moderation.review_card_failed chat_id=%s message_id=%s event_id=%s",
+            message.chat.id, message.message_id, outcome.event_id,
+        )
+
+
+def is_channel_post(message: Message) -> bool:
+    """Somebody posts as a channel of theirs: not an anonymous administrator, nor the group's own channel."""
+    return (
+        message.sender_chat is not None
+        and message.sender_chat.id != message.chat.id
+        and not message.is_automatic_forward
+    )
+
+
+def build_channel_post_router(service: ModerationService, allowed_group_ids: frozenset[int]) -> Router:
+    """Review what is posted as a channel. Telegram names a bot as its sender, which all else ignores.
+
+    The channel stands in for the member, with its negative ID. It gets no answers and does not enter the
+    group context.
+    """
+    router = Router(name="channel_posts")
+
+    async def review(message: Message, event_update: Update | None, *, edited: bool) -> None:
+        channel = message.sender_chat
+        if channel is None or message.chat.type != "supergroup" or message.chat.id not in allowed_group_ids:
+            return
+        incoming = _received(service, message, event_update, edited=edited, posted_as=channel)
+        first = service.repository.edits_first_observed_message(incoming) if edited else (
+            service.repository.mark_first_observed_message(
+                message.chat.id, channel.id, message.date.isoformat(), message.message_id
+            )
+        )
+        outcome = await service.moderate(incoming, force_llm_review=first)
+        if not outcome.superseded and outcome.action is Action.NEEDS_REVIEW:
+            await _send_review_card(service, message, outcome)
+
+    async def posted(message: Message, event_update: Update | None = None) -> None:
+        await review(message, event_update, edited=False)
+
+    async def changed(message: Message, event_update: Update | None = None) -> None:
+        await review(message, event_update, edited=True)
+
+    _ = router.message.register(posted, is_channel_post)
+    _ = router.edited_message.register(changed, is_channel_post)
+    return router
+
+
 def build_message_router(
     service: ModerationService,
     onboarding: OnboardingService,
@@ -110,23 +224,6 @@ def build_message_router(
 ) -> Router:
     router = Router(name="messages")
 
-    def received(message: Message, update: Update | None, *, edited: bool) -> MessageInput:
-        """Before the first request: from now on every result about an older text is outdated."""
-        assert message.from_user is not None
-        incoming = MessageInput(
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            user_id=message.from_user.id,
-            username=message.from_user.username,
-            display_name=message.from_user.full_name,
-            text=message.text or message.caption or "",
-            media_type=message.content_type if message.content_type != "text" else None,
-        )
-        return replace(incoming, revision=service.repository.register_message_revision(
-            incoming, (_edit_time(message) if edited else None) or _as_utc(message.date), edited=edited,
-            update_id=None if update is None else update.update_id,
-        ))
-
     async def moderate_incoming(message: Message, event_update: Update | None = None) -> None:
         if (
             message.from_user is None
@@ -135,7 +232,11 @@ def build_message_router(
             or message.chat.id not in allowed_group_ids
         ):
             return
-        incoming = received(message, event_update, edited=False)
+        incoming = _received(service, message, event_update, edited=False)
+        # Before the first request as well: an edit that overtakes this has to know it.
+        is_first_observed = onboarding.mark_first_observed_message(
+            message.chat.id, message.from_user.id, message.date, message.message_id
+        )
         is_group_admin = False
         try:
             is_group_admin = await service.gateway.is_group_administrator(
@@ -161,12 +262,12 @@ def build_message_router(
                 message.from_user.id,
                 error,
             )
+            service.repository.forget_first_observed_message(
+                message.chat.id, message.from_user.id, message.message_id
+            )
             return
         outcome = None
         if not is_group_admin:
-            is_first_observed = onboarding.mark_first_observed_message(
-                message.chat.id, message.from_user.id, message.date
-            )
             logger.info(
                 "message.received chat_id=%s message_id=%s user_id=%s first_observed=%s media_type=%s text_length=%s",
                 message.chat.id,
@@ -190,31 +291,7 @@ def build_message_router(
                 outcome.event_id,
             )
             if outcome.action is Action.NEEDS_REVIEW and outcome.event_id is not None:
-                try:
-                    review_message_id = await service.gateway.send_moderation_review(
-                        message.chat.id, message.message_id, outcome.event_id, review_reason(outcome)
-                    )
-                    registered = service.repository.set_moderation_review_message(
-                        outcome.event_id,
-                        message.chat.id,
-                        review_message_id,
-                        expected_version=outcome.content_version,
-                    )
-                    if not registered:
-                        try:
-                            await service.gateway.delete_message(message.chat.id, review_message_id)
-                        except Exception:
-                            logger.info(
-                                "moderation.stale_review_card_cleanup_failed chat_id=%s review_message_id=%s",
-                                message.chat.id, review_message_id,
-                            )
-                except Exception:
-                    # The audit event remains pending even if Telegram cannot accept the
-                    # card, so an administrator can still resolve it from the audit UI.
-                    logger.exception(
-                        "moderation.review_card_failed chat_id=%s message_id=%s event_id=%s",
-                        message.chat.id, message.message_id, outcome.event_id,
-                    )
+                await _send_review_card(service, message, outcome)
 
         if outcome is None or outcome.action in {Action.ALLOW, Action.RELEASE}:
             if not is_group_admin and (
@@ -265,7 +342,7 @@ def build_message_router(
             or message.chat.id not in allowed_group_ids
         ):
             return
-        incoming = received(message, event_update, edited=True)
+        incoming = _received(service, message, event_update, edited=True)
         try:
             is_group_admin = await service.gateway.is_group_administrator(
                 message.chat.id, message.from_user.id
@@ -283,7 +360,9 @@ def build_message_router(
             )
             return
 
-        outcome = await service.moderate(incoming, force_llm_review=False)
+        outcome = await service.moderate(
+            incoming, force_llm_review=service.repository.edits_first_observed_message(incoming)
+        )
         if outcome.superseded:
             return
         if outcome.action is Action.NEEDS_REVIEW:
@@ -303,31 +382,7 @@ def build_message_router(
                     exc_info=True,
                 )
             if outcome.event_id is not None:
-                try:
-                    review_message_id = await service.gateway.send_moderation_review(
-                        message.chat.id, message.message_id, outcome.event_id, review_reason(outcome)
-                    )
-                    registered = service.repository.set_moderation_review_message(
-                        outcome.event_id,
-                        message.chat.id,
-                        review_message_id,
-                        expected_version=outcome.content_version,
-                    )
-                    if not registered:
-                        try:
-                            await service.gateway.delete_message(message.chat.id, review_message_id)
-                        except Exception:
-                            logger.info(
-                                "moderation.stale_review_card_cleanup_failed chat_id=%s review_message_id=%s",
-                                message.chat.id, review_message_id,
-                            )
-                except Exception:
-                    logger.exception(
-                        "moderation.edited_review_card_failed chat_id=%s message_id=%s event_id=%s",
-                        message.chat.id,
-                        message.message_id,
-                        outcome.event_id,
-                    )
+                await _send_review_card(service, message, outcome)
             return
         if outcome.action in {Action.ALLOW, Action.RELEASE}:
             _capture_group_message(service, message, revision=incoming.revision, is_edit=True)

@@ -77,7 +77,7 @@ function mapEvent(event: ApiEvent): AuditEvent {
   return {
     id: `AUD-${event.id}`,
     time: new Date(event.created_at).toLocaleString('zh-CN', { hour12: false }),
-    user: `用户 ${event.user_id}`,
+    user: event.user_id < 0 ? `频道 ${event.user_id}` : `用户 ${event.user_id}`,
     username: event.username ? `@${event.username.replace(/^@/, '')}` : '—',
     status,
     risk: riskScore >= 0.9 ? '高风险' : riskScore >= 0.6 ? '中风险' : '低风险',

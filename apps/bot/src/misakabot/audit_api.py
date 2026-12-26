@@ -83,6 +83,9 @@ class TelegramAuditModerationGateway:
             raise TelegramCallError(method, response.status_code, str(result.get("description", "unknown error")))
 
     async def ban_member(self, chat_id: int, user_id: int) -> None:
+        if user_id < 0:  # a channel that somebody posts as
+            await self._call("banChatSenderChat", {"chat_id": chat_id, "sender_chat_id": user_id})
+            return
         await self._call("banChatMember", {"chat_id": chat_id, "user_id": user_id})
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
@@ -94,9 +97,14 @@ class TelegramAuditModerationGateway:
             logger.info("audit_api.message_already_absent chat_id=%s message_id=%s", chat_id, message_id)
 
     async def unban_member(self, chat_id: int, user_id: int) -> None:
+        if user_id < 0:
+            await self._call("unbanChatSenderChat", {"chat_id": chat_id, "sender_chat_id": user_id})
+            return
         await self._call("unbanChatMember", {"chat_id": chat_id, "user_id": user_id, "only_if_banned": True})
 
     async def restore_permissions(self, chat_id: int, user_id: int) -> None:
+        if user_id < 0:  # a channel is either banned or not
+            return
         await self._call(
             "restrictChatMember",
             {

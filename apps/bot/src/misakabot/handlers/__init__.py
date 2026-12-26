@@ -11,7 +11,7 @@ from ..service import ModerationService
 from .admin import AdminActions
 from .commands import build_command_router
 from .lottery import build_lottery_router
-from .messages import build_message_router
+from .messages import build_channel_post_router, build_message_router
 from .moderation import build_moderation_router
 from .onboarding import build_onboarding_router
 
@@ -50,6 +50,7 @@ def build_dispatcher(
     dispatcher = Dispatcher()
     # Commands and service messages must precede the catch-all moderation handler.
     dispatcher.include_routers(
+        build_channel_post_router(service, allowed_group_ids),  # first: a channel may use no command
         build_command_router(service, onboarding, allowed_group_ids, admin, replies, audit_web_app_url),
         *((build_lottery_router(service, allowed_group_ids, admin, lottery),) if lottery is not None else ()),
         build_onboarding_router(service, onboarding, allowed_group_ids, admin, bot_user_id),

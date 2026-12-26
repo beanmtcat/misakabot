@@ -63,7 +63,9 @@ class ModerationService:
                     error,
                 )
                 verdict = None
-            if verdict is not None and verdict.is_ad:
+            if verdict is None:
+                action, review, signals = self._without_verdict(incoming, signals)
+            elif verdict.is_ad:
                 action, review = Action.NEEDS_REVIEW, ReviewStatus.PENDING
             else:
                 action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
@@ -113,12 +115,11 @@ class ModerationService:
                 incoming.user_id,
                 error,
             )
-            stored = self.repository.record_judgement(
-                incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED
-            )
+            action, review, signals = self._without_verdict(incoming, signals)
+            stored = self.repository.record_judgement(incoming, normalized, signals, None, action, review)
             if stored is None:
                 return self._superseded(incoming, signals)
-            return ModerationOutcome(Action.ALLOW, None, signals, stored[0], content_version=stored[1])
+            return ModerationOutcome(action, None, signals, stored[0], content_version=stored[1])
 
         # Kimi only classifies the message. It never deletes or bans a member:
         # every advertising verdict that meets the review threshold is sent to
@@ -137,6 +138,16 @@ class ModerationService:
             verdict.confidence, verdict.category, event_id,
         )
         return ModerationOutcome(action, verdict, signals, event_id, content_version=content_version)
+
+    def _without_verdict(
+        self, incoming: MessageInput, signals: SuspicionSignals
+    ) -> tuple[Action, ReviewStatus, SuspicionSignals]:
+        """The model has failed. That allows a message, but not an edit of one that waits for a decision."""
+        if not self.repository.awaits_review(incoming):
+            return Action.ALLOW, ReviewStatus.NOT_REQUIRED, signals
+        return Action.NEEDS_REVIEW, ReviewStatus.PENDING, replace(
+            signals, reasons=("待复核消息被编辑，自动审核暂不可用", *signals.reasons)
+        )
 
     @staticmethod
     def _superseded(incoming: MessageInput, signals: SuspicionSignals) -> ModerationOutcome:

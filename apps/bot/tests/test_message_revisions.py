@@ -20,7 +20,10 @@ from aiogram.client.session.base import BaseSession
 from aiogram.types import Update
 
 from misakabot.domain import ModerationVerdict
-from misakabot.handlers.messages import build_message_router
+from misakabot.gateway import AiogramGateway
+from misakabot.handlers import build_dispatcher
+from misakabot.handlers.messages import build_channel_post_router, build_message_router
+from misakabot.onboarding import OnboardingService
 from misakabot.repository import AuditRepository
 from misakabot.service import ModerationService
 from tests.isolated_postgres import isolated_repository, requires_postgres
@@ -29,6 +32,11 @@ from tests.test_audit_decisions import (
 )
 
 AD, CLEAN = "出 微信号 抖音号 QQ号 广告", "出 微信号 抖音号 QQ号 正常"  # both are suspicious, so the model is asked
+CHANNEL = -100777
+AS_CHANNEL: dict[str, Any] = {
+    "from": {"id": 136817688, "is_bot": True, "first_name": "Channel", "username": "Channel_Bot"},
+    "sender_chat": {"id": CHANNEL, "type": "channel", "title": "spam", "username": "spam_channel"},
+}
 Step = tuple[str, int, int]  # text, seconds after the message (0 with no edit), update number
 
 
@@ -36,7 +44,8 @@ class MessageRevisionTests(AuditDecisionCase):
     EVERY: int = 1
 
     def _begin(self) -> None:
-        for table in ("moderation_events", "blocked_indicators", "group_messages", "member_action_leases", "message_revisions"):
+        for table in ("moderation_events", "blocked_indicators", "group_messages", "member_action_leases", "message_revisions",
+                      "member_first_observations"):
             _ = self.repo.execute_write(cast(Any, f"DELETE FROM {table}"), ())
         self.calls: list[str] = []
         self.banned = False
@@ -52,20 +61,25 @@ class MessageRevisionTests(AuditDecisionCase):
         self.removed: list[int] = []
         self.answered: list[str] = []
         self.is_admin = False
+        self.model_error: Exception | None = None
+        self.lookup_error: Exception | None = None
         self.event = 0
 
     async def _judge(self, normalized: Any, *_: Any) -> ModerationVerdict:
         text = normalized.raw_text
         self.asked[text].set()
+        if self.model_error is not None:
+            raise self.model_error
         if text in self.gates:
             await self.gates[text].wait()
         return ModerationVerdict("广告" in text, "ad", 0.98, (), "fixture")
 
-    async def _deliver(self, step: Step, *, by: AuditRepository | None = None) -> None:
+    async def _deliver(self, step: Step, *, by: AuditRepository | None = None, **extra: Any) -> None:
         text, after, number = step
+        name = extra.get("caption", text)
 
         async def send_card(chat: int, message: int, event: int, reason: str) -> int:
-            self.cards[len(self.cards) + 50] = text
+            self.cards[len(self.cards) + 50] = name
             return len(self.cards) + 49
 
         async def delete(chat: int, message: int) -> None:
@@ -75,14 +89,15 @@ class MessageRevisionTests(AuditDecisionCase):
             self.answered.append(message.text)
 
         gateway = SimpleNamespace(
-            is_group_administrator=AsyncMock(return_value=self.is_admin),
+            is_group_administrator=AsyncMock(side_effect=self.lookup_error, return_value=self.is_admin),
             send_moderation_review=send_card, delete_message=delete,
         )
         service = ModerationService(
             by or self._another_repository(), cast(Any, gateway), cast(Any, SimpleNamespace(judge=self._judge)))
         dispatcher = Dispatcher()
+        _ = dispatcher.include_router(build_channel_post_router(service, frozenset({CHAT})))
         _ = dispatcher.include_router(build_message_router(
-            service, Mock(mark_first_observed_message=Mock(return_value=False)), frozenset({CHAT}),
+            service, OnboardingService(service.repository, cast(Any, gateway)), frozenset({CHAT}),
             cast(Any, SimpleNamespace(
                 handle=answer, bot_username="TestBot", addressed_memory_action=Mock(return_value=None))),
         ))
@@ -90,6 +105,7 @@ class MessageRevisionTests(AuditDecisionCase):
         message = {
             "message_id": MESSAGE, "date": sent, "chat": {"id": CHAT, "type": "supergroup"}, "text": text,
             "from": {"id": MEMBER, "is_bot": False, "first_name": "M", "username": "m"},
+            **extra,
         }
         edit = {} if after < 0 else {"edit_date": sent + after}
         _ = await dispatcher.feed_update(
@@ -285,6 +301,160 @@ class MessageRevisionTests(AuditDecisionCase):
         self.assertEqual((shown["action"], shown["ban_carried_out"], shown["member_blocked"]), ("allow", 1, 1))
         self.assertEqual((await self._page("restore", shown))[0], 200)
         self.assertFalse(self.banned)
+
+    async def test_editing_the_first_message_is_no_way_around_its_review(self) -> None:
+        original, edit = ("今晚一起做菜，广告", -1, 100), ("今晚一起做菜，广告。", 1, 101)  # no rule matches these
+        for order in ("edit while reviewed", "edit afterwards", "edit first", "edit during a crash"):
+            with self.subTest(order=order):
+                self._begin()
+                if order in {"edit while reviewed", "edit during a crash"}:
+                    self._hold(original)
+                    late = await self._started(original)
+                    if order == "edit during a crash":
+                        _ = late.cancel()
+                    await self._deliver(edit)
+                    self.gates[original[0]].set()
+                    _ = await asyncio.gather(late, return_exceptions=True)
+                    if order == "edit during a crash":
+                        await self._deliver(original)
+                else:
+                    for step in (edit, original) if order == "edit first" else (original, edit):
+                        await self._deliver(step)
+                self.assertTrue(self.asked[edit[0]].is_set())
+                self.assertEqual((self._row()["raw_text"], self._state()), (edit[0], ("needs_review", "pending")))
+                self.assertIsNone(self._context())
+                self.assertEqual(self.cards[int(self._row()["review_message_id"])], edit[0])
+
+    async def test_first_message_that_is_handled_again_is_still_reviewed(self) -> None:
+        first = ("今晚一起做菜，广告", -1, 100)
+        self._hold(first)
+        cut_off = await self._started(first)
+        _ = cut_off.cancel()
+        _ = await asyncio.gather(cut_off, return_exceptions=True)
+        self.gates = {}
+        await self._deliver(first)
+        self.assertEqual(self._state(), ("needs_review", "pending"))
+
+    async def test_first_message_that_could_not_be_reviewed_does_not_count(self) -> None:
+        self.lookup_error = RuntimeError("Telegram is away")
+        await self._deliver(("今晚一起做菜，广告 0", -1, 100))
+        self.assertIsNone(self.repo.query_one("SELECT 1 AS x FROM moderation_events", ()))
+        self.lookup_error = None
+        await self._deliver(("今晚一起做菜，广告 1", -1, 101))
+        self.assertEqual(self._state(), ("needs_review", "pending"))
+
+    async def test_model_failure_does_not_allow_an_edit_that_waits_for_a_decision(self) -> None:
+        soft = "今晚一起做菜，广告"  # only reviewed as the first message of a member
+        for first, second in ((f"{AD} 0", f"{AD} 1"), (soft, f"{soft} 1"), (soft, f"{AD} 1")):
+            with self.subTest(first=first, second=second):
+                self._begin()
+                await self._deliver((first, -1, 100))
+                self.model_error = RuntimeError("the model is away")
+                await self._deliver((second, 5, 101))
+                self.assertEqual((self._row()["raw_text"], self._state()), (second, ("needs_review", "pending")))
+                self.assertIsNone(self._context())
+                self.assertEqual(self.cards[int(self._row()["review_message_id"])], second)
+                shown = await self._shown()
+                assert shown is not None
+                self.assertIn("自动审核暂不可用", shown["signals"]["reasons"][0])
+                self.assertIn("已封禁", (await self._card("ban"))[0])
+
+    async def test_model_failure_still_allows_other_messages(self) -> None:
+        self.model_error = RuntimeError("the model is away")
+        await self._deliver((f"{AD} 0", -1, 100))
+        self.assertEqual(self._state(), ("allow", "not_required"))
+        await self._deliver((f"{AD} 1", 5, 101))
+        self.assertEqual((self._state(), self.cards), (("allow", "not_required"), {}))
+
+    async def test_addresses_that_are_not_shown_are_reviewed(self) -> None:
+        url, words = "https://t.me/somewhere", "广告看这里"
+        link = [{"type": "text_link", "offset": 2, "length": 3, "url": url}]
+        photo = [{"file_id": "x", "file_unique_id": "x", "width": 1, "height": 1}]
+        for name, extra in (
+            ("words", {"entities": link}),
+            ("caption", {"text": None, "caption": words, "caption_entities": link, "photo": photo}),
+            ("button", {"reply_markup": {"inline_keyboard": [[{"text": "x", "url": url}]]}}),
+        ):
+            with self.subTest(name=name):
+                self._begin()
+                self._seen_before()
+                await self._deliver((words, -1, 100), **extra)
+                self.assertEqual(self._state(), ("needs_review", "pending"))
+                self.assertEqual(self._row()["raw_text"], f"{words}\n[隐藏链接] {url}")
+                self.assertIsNone(self._context())
+        self._begin()
+        self._seen_before()
+        await self._deliver((words, -1, 100))
+        self.assertEqual((self._state(), self._context()), (("allow", "not_required"), words))
+        await self._deliver((words, 5, 101), entities=link)  # the same words, but now they lead somewhere
+        self.assertEqual((self._state(), self._context()), (("needs_review", "pending"), None))
+
+    async def test_address_that_is_shown_is_nothing_special(self) -> None:
+        self._seen_before()
+        await self._deliver(("t.me/somewhere", -1, 100), entities=[
+            {"type": "text_link", "offset": 0, "length": 14, "url": "https://t.me/somewhere/"}])
+        self.assertEqual((self._row()["raw_text"], self._state()), ("t.me/somewhere", ("allow", "not_required")))
+        self.assertFalse(self.asked["t.me/somewhere"].is_set())
+
+    async def test_what_is_posted_as_a_channel_is_reviewed_and_the_channel_banned(self) -> None:
+        soft = "今晚一起做菜，广告"
+        for where, text, edited in product(("card", "page"), (AD, soft), (False, True)):
+            with self.subTest(where=where, text=text, edited=edited):
+                self._begin()
+                if edited:
+                    await self._deliver(("今晚一起做菜", -1, 100), **AS_CHANNEL)
+                    self.assertEqual((self._state(), self.cards), (("allow", "not_required"), {}))
+                await self._deliver((text, 5 if edited else -1, 101), **AS_CHANNEL)
+                self.assertEqual((self._state(), self._row()["user_id"]), (("needs_review", "pending"), CHANNEL))
+                self.assertEqual(self._row()["username"], "spam_channel")
+                self.assertEqual((self.answered, self._context()), ([], None))
+                self.assertEqual(self.cards[int(self._row()["review_message_id"])], text)
+                if where == "card":
+                    self.assertIn("已封禁", (await self._card("ban"))[0])
+                    self.assertEqual(self.calls, [BAN, DELETE])  # AiogramGateway tells them apart
+                else:
+                    self.assertEqual((await self._page("confirm-ban"))[0], 200)
+                    self.assertEqual(self.calls, ["banChatSenderChat", DELETE])
+                self.assertTrue(self.repo.is_user_blocked(CHANNEL))
+                self.calls.clear()
+                self.assertEqual((await self._page("restore"))[0], 200)
+                self.assertEqual(self.calls, ["unbanChatSenderChat"])
+                self.assertFalse(self.repo.is_user_blocked(CHANNEL))
+
+    async def test_group_and_its_own_channel_are_not_reviewed(self) -> None:
+        for extra in (
+            {**AS_CHANNEL, "sender_chat": {"id": CHAT, "type": "supergroup", "title": "us"}},  # anonymous administrator
+            {**AS_CHANNEL, "is_automatic_forward": True},
+        ):
+            await self._deliver((AD, -1, 100), **extra)
+            self.assertEqual((self.repo.query_all("SELECT id FROM moderation_events", ()), self.cards), ([], {}))
+
+    async def test_channel_cannot_hide_in_a_command(self) -> None:
+        gateway = Mock(is_group_administrator=AsyncMock(return_value=False), send_moderation_review=AsyncMock(return_value=50))
+        repo = self._another_repository()
+        service = ModerationService(repo, gateway, cast(Any, SimpleNamespace(judge=self._judge)))
+        bot = Bot("123456:offline-test-token", session=AsyncMock(spec=BaseSession))
+        dispatcher = build_dispatcher(bot, service, OnboardingService(repo, gateway), frozenset({CHAT}), frozenset())
+        for number, command in enumerate(("/unban", "/my_memory", "/audit", "")):
+            _ = await dispatcher.feed_update(bot, Update.model_validate({"update_id": number, "message": {
+                "message_id": 200 + number, "date": int(self.sent.timestamp()), "text": f"{command} {AD}",
+                "chat": {"id": CHAT, "type": "supergroup"}, **AS_CHANNEL}}))
+        self.assertEqual(gateway.send_moderation_review.await_count, 4)
+
+    async def test_gateway_bans_a_channel_as_a_channel(self) -> None:
+        bot = AsyncMock()
+        gateway = AiogramGateway(bot, self.repo)
+        await gateway.ban_member(CHAT, CHANNEL)
+        await gateway.unban_member(CHAT, CHANNEL)
+        await gateway.replace_moderation_review(CHAT, 50, "x", CHANNEL)
+        bot.ban_chat_sender_chat.assert_awaited_once_with(CHAT, CHANNEL)
+        bot.unban_chat_sender_chat.assert_awaited_once_with(CHAT, CHANNEL)
+        bot.ban_chat_member.assert_not_awaited()
+        bot.unban_chat_member.assert_not_awaited()
+        self.assertIsNone(bot.edit_message_text.await_args.kwargs["reply_markup"])
+
+    def _seen_before(self) -> None:
+        _ = self.repo.mark_first_observed_message(CHAT, MEMBER, self.sent.isoformat(), 1)
 
     async def test_old_revisions_are_forgotten(self) -> None:
         await self._deliver((AD, -1, 100))

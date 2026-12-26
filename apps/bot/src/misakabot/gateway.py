@@ -146,6 +146,9 @@ class AiogramGateway:
     async def ban_member(self, chat_id: int, user_id: int, *, duration_hours: int = 0) -> None:
         if not 0 <= duration_hours <= 8784:
             raise ValueError("duration_hours must be 0..8784 (0 = permanent)")
+        if user_id < 0:  # a channel that somebody posts as
+            _ = await self.bot.ban_chat_sender_chat(chat_id, user_id)
+            return
         if duration_hours:
             until_date = datetime.now(timezone.utc) + timedelta(hours=duration_hours)
             _ = await self.bot.ban_chat_member(chat_id, user_id, until_date=until_date)
@@ -153,6 +156,9 @@ class AiogramGateway:
             _ = await self.bot.ban_chat_member(chat_id, user_id)
 
     async def unban_member(self, chat_id: int, user_id: int) -> None:
+        if user_id < 0:
+            _ = await self.bot.unban_chat_sender_chat(chat_id, user_id)
+            return
         _ = await self.bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
 
     async def is_group_administrator(self, chat_id: int, user_id: int) -> bool:
@@ -435,7 +441,7 @@ class AiogramGateway:
         self, chat_id: int, review_message_id: int, text: str, user_id: int | None = None
     ) -> None:
         markup = None
-        if user_id is not None:
+        if user_id is not None and user_id > 0:  # a channel has no member information
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[[
                     InlineKeyboardButton(text="查看用户信息", callback_data=f"user_info:{user_id}")

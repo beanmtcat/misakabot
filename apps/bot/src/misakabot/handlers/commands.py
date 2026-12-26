@@ -89,7 +89,8 @@ def build_command_router(
                 _ = await message.answer("用户 ID 必须是数字；或直接回复该用户消息后发送 /unban。")
                 return
         elif message.reply_to_message and message.reply_to_message.from_user:
-            target_user_id = message.reply_to_message.from_user.id
+            posted_as = message.reply_to_message.sender_chat
+            target_user_id = message.reply_to_message.from_user.id if posted_as is None else posted_as.id
         else:
             _ = await message.answer("直接回复目标用户的消息发送 /unban，或使用 /unban <Telegram 用户 ID>。")
             return

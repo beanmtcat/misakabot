@@ -323,6 +323,10 @@ class AuditRepository(VerificationStore):
                 )
                 """
             )
+            if "message_id" not in {
+                row[1] for row in connection.execute("PRAGMA table_info(member_first_observations)")
+            }:
+                _ = connection.execute("ALTER TABLE member_first_observations ADD COLUMN message_id INTEGER")
             _ = connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS join_request_events (
@@ -4222,19 +4226,57 @@ class AuditRepository(VerificationStore):
             ).fetchone()
         return row is not None
 
-    def mark_first_observed_message(self, chat_id: int, user_id: int, timestamp: str) -> bool:
-        """Return true exactly once for every sender observed in a specific group."""
+    def mark_first_observed_message(
+        self, chat_id: int, user_id: int, timestamp: str, message_id: int | None = None
+    ) -> bool:
+        """Return true for the first message of every sender in a group, also when it is handled again."""
         with closing(self._connect()) as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO member_first_observations(chat_id, user_id, first_message_at)
-                VALUES (%s, %s, %s)
+                INSERT INTO member_first_observations(chat_id, user_id, first_message_at, message_id)
+                VALUES (%s, %s, %s, %s)
                 ON CONFLICT(chat_id, user_id) DO NOTHING
                 """,
-                (chat_id, user_id, timestamp),
+                (chat_id, user_id, timestamp, message_id),
             )
             connection.commit()
-        return cursor.rowcount == 1
+        return cursor.rowcount == 1 or (
+            message_id is not None and self._first_observed_message(chat_id, user_id) == (message_id,)
+        )
+
+    def _first_observed_message(self, chat_id: int, user_id: int) -> tuple[int | None] | None:
+        row = self.query_one(
+            "SELECT message_id FROM member_first_observations WHERE chat_id=%s AND user_id=%s", (chat_id, user_id)
+        )
+        if row is None:
+            return None
+        return (None if row["message_id"] is None else database_integer(row["message_id"]),)
+
+    def edits_first_observed_message(self, incoming: MessageInput) -> bool:
+        """Whether this edit needs the review of a member's first message: otherwise changing one
+        character would be a way around it. Also if the edit has overtaken the message itself."""
+        first = self._first_observed_message(incoming.chat_id, incoming.user_id)
+        return incoming.revision == 1 if first is None else first == (incoming.message_id,)
+
+    def awaits_review(self, incoming: MessageInput) -> bool:
+        """Whether an administrator still has to decide about this message."""
+        return self.query_one(
+            """
+            SELECT id FROM moderation_events
+            WHERE chat_id=%s AND message_id=%s AND action=%s AND review_status IN (%s, %s)
+            """,
+            (
+                incoming.chat_id, incoming.message_id, Action.NEEDS_REVIEW.value,
+                ReviewStatus.PENDING.value, "resolving",
+            ),
+        ) is not None
+
+    def forget_first_observed_message(self, chat_id: int, user_id: int, message_id: int) -> None:
+        """It could not be reviewed, so that the next one is the first."""
+        _ = self.execute_write(
+            "DELETE FROM member_first_observations WHERE chat_id=%s AND user_id=%s AND message_id=%s",
+            (chat_id, user_id, message_id),
+        )
 
 POSTGRES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS moderation_events (
@@ -4320,6 +4362,7 @@ CREATE TABLE IF NOT EXISTS member_first_observations (
     chat_id BIGINT NOT NULL,
     user_id BIGINT NOT NULL,
     first_message_at TIMESTAMPTZ NOT NULL,
+    message_id BIGINT,
     PRIMARY KEY(chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS join_request_events (
@@ -4713,6 +4756,7 @@ class PostgresAuditRepository(AuditRepository):
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS ban_carried_out INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS decision_version INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS review_claim TEXT",
+                "ALTER TABLE member_first_observations ADD COLUMN IF NOT EXISTS message_id BIGINT",
                 "ALTER TABLE member_joins ADD COLUMN IF NOT EXISTS reported INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_remaining_seconds INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_ban_until TIMESTAMPTZ",
