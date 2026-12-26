@@ -3,8 +3,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
+from .domain import Picture
+
 
 class TelegramGateway(Protocol):
+    async def download_picture(self, file_id: str) -> Picture | None: ...
+
     async def delete_message(self, chat_id: int, message_id: int) -> None: ...
 
     async def restrict_member(self, chat_id: int, user_id: int, minutes: int) -> None: ...

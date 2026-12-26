@@ -4,6 +4,7 @@ import asyncio
 import html as html_lib
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -20,10 +21,11 @@ from .chat_mute import (
     mute_release_keyboard,
 )
 from .checkin import CHECKIN_MUTE_FAILED_REACTION, ToxicCheckinService
-from .domain import OnboardingState, ReplyRequest, is_mute_length
+from .domain import OnboardingState, Picture, ReplyRequest, is_mute_length
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
 from .memory_command import MemoryCommandService, might_be_memory_command
+from .message_pictures import Albums, shows_a_picture, visible_pictures
 from .mute_intent import (
     CLARIFICATION,
     DURATION_CLARIFICATION,
@@ -43,6 +45,8 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 BOT_WAKE_WORDS = ("猫猫",)
+MOST_DISCUSSED = 4  # pictures for one answer
+PictureLoader = Callable[[str], Awaitable[Picture | None]]
 AdminChecker = Callable[[int, int], Awaitable[bool]]
 MessageDeletionScheduler = Callable[[int, int, int], Awaitable[None]]
 
@@ -79,10 +83,11 @@ def _is_explicit_bot_reply_trigger(
     *,
     bot_user_id: int | None,
     bot_username: str | None,
+    looks_at_pictures: bool = False,
 ) -> bool:
     """Only spend an LLM call when a member intentionally addresses this bot."""
     text = _message_text(message).strip()
-    if not text or text.startswith("/"):
+    if text.startswith("/") or not (text or looks_at_pictures and shows_a_picture(message)):
         return False
     if bot_username and f"@{bot_username.casefold()}" in text.casefold():
         return True
@@ -160,8 +165,14 @@ class GroupReplyService:
         is_member_unrestricted: MemberCheck | None = None,
         active_mute_until: MuteLookup | None = None,
         owner_moderation_service: OwnerModerationService | None = None,
+        download_picture: PictureLoader | None = None,
     ) -> None:
         self.bot: Bot = bot
+        # Only the Pydantic AI backend can look at pictures.
+        self.download_picture: PictureLoader | None = download_picture if hasattr(client, "reply_structured") else None
+        self.albums: Albums = Albums()
+        # Which pictures an answer was about, so that one can go on asking by replying to it.
+        self._discussed: OrderedDict[tuple[int, int], tuple[str, ...]] = OrderedDict()
         self.repository: AuditRepository = repository
         self.client: GroupReplyClient | None = client
         self.bot_user_id: int | None = bot_user_id
@@ -446,6 +457,41 @@ class GroupReplyService:
         self.mute_ledger.finish_notice(record, token, sent.message_id)
         return sent
 
+    def _pictures_to_discuss(self, messages: list[Message]) -> tuple[tuple[str, str], ...]:
+        """Origin and file ID: first what the member sends, then what they reply to."""
+        def of(message: Message, origin: str) -> list[tuple[str, str]]:
+            preview = "" if shows_a_picture(message) else "，是视频、动画或文件的预览图"
+            return [(origin + preview, picture.file_id) for picture in visible_pictures(message)]
+
+        found = [picture for message in messages for picture in of(message, "当前提问者发来")]
+        replied = messages[0].reply_to_message
+        if replied is not None:
+            author = replied.from_user.full_name if replied.from_user is not None else "群友"
+            found += of(replied, f"被回复的消息，作者：{author}")
+            found += [
+                ("之前聊到的图片", file_id)
+                for file_id in self._discussed.get((replied.chat.id, replied.message_id), ())
+            ]
+        origins: dict[str, str] = {}
+        for origin, file_id in found:
+            _ = origins.setdefault(file_id, origin)
+        return tuple((origin, file_id) for file_id, origin in origins.items())[:MOST_DISCUSSED]
+
+    async def _load_pictures(
+        self, message: Message, wanted: tuple[tuple[str, str], ...]
+    ) -> tuple[tuple[str, Picture], ...]:
+        load = self.download_picture
+        if load is None:
+            return ()
+        results = await asyncio.gather(*(load(file_id) for _, file_id in wanted), return_exceptions=True)
+        failures = [type(item).__name__ for item in results if isinstance(item, BaseException)]
+        if failures:
+            logger.warning(
+                "group_reply.picture_unavailable chat_id=%s message_id=%s reasons=%s",
+                message.chat.id, message.message_id, ",".join(failures),
+            )
+        return tuple((origin, item) for (origin, _), item in zip(wanted, results) if isinstance(item, Picture))
+
     async def handle(self, message: Message) -> None:
         if message.from_user is None:
             return
@@ -453,11 +499,12 @@ class GroupReplyService:
             return
         group_reply_client = self.client
         bot_username = self.bot_username
-        dmit_knowledge_group_ids = self.knowledge_group_ids
         if group_reply_client is None:
             return
+        self.albums.add(message)
         if not _is_explicit_bot_reply_trigger(
-            message, bot_user_id=self.bot_user_id, bot_username=bot_username
+            message, bot_user_id=self.bot_user_id, bot_username=bot_username,
+            looks_at_pictures=self.download_picture is not None,
         ):
             return
         previous = self.mute_ledger.find(message.chat.id, message.message_id)
@@ -467,8 +514,17 @@ class GroupReplyService:
                 _ = await self._send_mute_result(message, await self.mute_ledger.reconcile(previous))
             return
         user_message = _reply_prompt_text(_message_text(message), bot_username)
+        wanted: tuple[tuple[str, str], ...] = ()
+        if self.download_picture is not None:
+            messages = await self.albums.gather(message)
+            if messages is None:
+                return
+            wanted = self._pictures_to_discuss(messages)
         if not user_message:
-            _ = await message.reply("想问什么？请在 @Bot 后补充具体问题。")
+            if not wanted:
+                _ = await message.reply("想问什么？请在 @Bot 后补充具体问题。")
+                return
+            await self._converse(message, group_reply_client, "", wanted)
             return
         memory_request = _memory_request(user_message)
         if memory_request is not None:
@@ -514,6 +570,17 @@ class GroupReplyService:
                         message.message_id,
                     )
                 return
+        await self._converse(message, group_reply_client, user_message, wanted)
+
+    async def _converse(
+        self, message: Message, group_reply_client: GroupReplyClient, user_message: str,
+        wanted: tuple[tuple[str, str], ...],
+    ) -> None:
+        """Answer with the model. Without words the pictures are what it is about."""
+        if message.from_user is None:
+            return
+        bot_username = self.bot_username
+        dmit_knowledge_group_ids = self.knowledge_group_ids
         replied = message.reply_to_message
         replied_text = _message_text(replied) if replied else None
         repository = self.repository
@@ -532,7 +599,7 @@ class GroupReplyService:
             else (dmit_knowledge_for_query(user_message) if message.chat.id in dmit_knowledge_group_ids else ())
         )
         self_mute: SelfMuteAction | None = None
-        if use_pydantic and (candidate_self_mute := self._self_mute_action(message)) is not None:
+        if use_pydantic and user_message and (candidate_self_mute := self._self_mute_action(message)) is not None:
             intent = await self._mute_intent.classify(user_message)
             if intent == "unclear":
                 _ = await _send_generated_reply(message, CLARIFICATION)
@@ -553,12 +620,20 @@ class GroupReplyService:
                 from .pydantic_chat import PydanticGroupReplyClient
 
                 assert isinstance(group_reply_client, PydanticGroupReplyClient)
+                pictures = await self._load_pictures(message, wanted)
+                if not user_message and not pictures:
+                    _ = await _send_generated_reply(message, "这张图片我没能打开，可以换一张，或者用文字告诉我。")
+                    return
+                question = user_message or "（只发了图片，没有文字）"
+                if len(pictures) < len(wanted):
+                    question += f"\n（另有 {len(wanted) - len(pictures)} 张图片没能打开，你看不到；相关时请如实说明。）"
                 replied_from = replied.from_user if replied else None
                 request = ReplyRequest(
                     chat_id=message.chat.id,
                     user_id=message.from_user.id,
                     message_id=message.message_id,
-                    user_message=user_message,
+                    user_message=question,
+                    pictures=pictures,
                     sender_display_name=message.from_user.full_name,
                     sender_username=message.from_user.username,
                     replied_message=replied_text,
@@ -612,8 +687,13 @@ class GroupReplyService:
         if sent is None:
             return
         try:
+            if wanted:
+                self._discussed[(message.chat.id, sent.message_id)] = tuple(file_id for _, file_id in wanted)
+                while len(self._discussed) > 500:
+                    _ = self._discussed.popitem(last=False)
+            asked = f"[图片] {user_message}".rstrip() if wanted else user_message
             now = datetime.now(timezone.utc).isoformat()
-            repository.record_assistant_message(message.chat.id, message.from_user.id, "user", user_message, now)
+            repository.record_assistant_message(message.chat.id, message.from_user.id, "user", asked, now)
             repository.record_assistant_message(message.chat.id, message.from_user.id, "assistant", answer, now)
             if self.bot_user_id is not None:
                 repository.upsert_group_message(

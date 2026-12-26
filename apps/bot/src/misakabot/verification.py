@@ -860,6 +860,13 @@ def forget_hold(record: Verification, token: str) -> Verification | None:
     return replace(record, held_until=None) if record.token == token else None
 
 
+def end_hold(record: Verification, token: str) -> Verification | None:
+    """A ban took its place, so nothing holds the member if they are let in again."""
+    if record.token != token:
+        return None
+    return replace(record, held_until=None, held_at=None, hold_confirmed=False, left_hold=None)
+
+
 def keep_left_hold(record: Verification) -> Verification | None:
     """The member was removed while our restriction was on its way; it may outlive that."""
     if record.state is not OnboardingState.DECLINED or record.token is not None:

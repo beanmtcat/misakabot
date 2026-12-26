@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import cast
 
 from aiogram import Router
 from aiogram.types import (
-    Audio, Chat, Contact, Document, InlineKeyboardMarkup, Message, MessageEntity, Poll, Update, Venue,
+    Audio, Chat, Checklist, Contact, Document, InlineKeyboardMarkup, Message, MessageEntity, PhotoSize, Poll,
+    RichMessage, Update, Venue,
 )
 
 from ..domain import Action, MessageInput, ModerationOutcome
 from ..group_reply import GroupReplyService
 from ..lottery import LotteryService, is_lottery_chatter
+from ..message_pictures import MOST_PICTURES, visible_pictures
 from ..onboarding import OnboardingService
 from ..service import ModerationService
-from ..signals import HIDDEN_LINK_MARK
+from ..signals import EDIT_STILL_WAITS_REASON, EDIT_WITHOUT_MODEL_REASON, HIDDEN_LINK_MARK
 from .commands import is_management_command, personal_memory_arguments
 
 logger = logging.getLogger(__name__)
@@ -95,6 +99,8 @@ def _capture_group_message(
 def review_reason(outcome: ModerationOutcome) -> str:
     """Format a concise operator-facing reason without repeating the source post."""
     verdict = outcome.verdict
+    if outcome.signals.reasons[:1] in {(EDIT_STILL_WAITS_REASON,), (EDIT_WITHOUT_MODEL_REASON,)}:
+        return outcome.signals.reasons[0]
     if verdict is not None and verdict.reason:
         reason = " ".join(verdict.reason.split())[:180]
         confidence = round(verdict.confidence * 100)
@@ -139,7 +145,47 @@ def _shown_beside_the_text(message: Message) -> list[str]:
         parts.append(("音频", [audio.title, audio.performer, audio.file_name]))
     if getattr(message, "external_reply", None) is not None and message.quote is not None:
         parts.append(("引用其他聊天", [message.quote.text]))
+    checklist: Checklist | None = getattr(message, "checklist", None)
+    if checklist is not None:
+        parts.append(("清单", [checklist.title, *(task.text for task in checklist.tasks)]))
+    rich: RichMessage | None = getattr(message, "rich_message", None)
+    if rich is not None:
+        words: list[str | None] = list(_words(rich.model_dump(mode="json", exclude_none=True)))
+        parts.append(("富文本", ["".join(filter(None, words))]))
     return [f"[{kind}] {' / '.join(filter(None, words))}" for kind, words in parts if any(words)]
+
+
+def _words(content: object) -> Iterator[str]:
+    """All that a rich message shows or leads to. Its parts are nested in many ways, so rather too much."""
+    if isinstance(content, str):
+        yield content
+    elif isinstance(content, list):
+        for item in cast("list[object]", content):
+            yield from _words(item)
+    elif isinstance(content, dict):
+        for key, item in cast("dict[str, object]", content).items():
+            if key == "url":
+                yield f" {item} "
+            elif key not in _NOT_SHOWN and not key.endswith("_id"):
+                yield from _words(item)
+        if str(cast("dict[str, object]", content).get("type")) in _BLOCKS:
+            yield "\n"
+
+
+_NOT_SHOWN = frozenset({
+    "type", "mime_type", "align", "valign", "language", "name", "anchor_name", "reference_name",
+    "date_time_format", "style", "callback_data", "user",
+})
+_BLOCKS = frozenset({"paragraph", "section_heading", "preformatted", "footer", "list", "block_quotation", "table"})
+
+
+def _picture_mark(picture: PhotoSize | Document) -> str:
+    """Tells pictures apart in the stored text, so that exchanging one is an edit like any other.
+
+    In letters only: digits could look like a price or an account number to the rules.
+    """
+    digest = hashlib.sha256(picture.file_unique_id.encode()).digest()
+    return f"[图片 #{''.join(chr(ord('a') + byte % 16) for byte in digest[:8])}]"
 
 
 def _shows(words: str, url: str) -> bool:
@@ -155,14 +201,22 @@ def _received(
     """Before the first request: from now on every result about an older text is outdated."""
     sender = posted_as or message.from_user
     assert sender is not None
-    text = message.text or message.caption or ""
+    pictures = visible_pictures(message)
+    lines = [
+        message.text or message.caption or "",
+        *_shown_beside_the_text(message),
+        *(f"{HIDDEN_LINK_MARK} {link}" for link in _hidden_links(message)),
+        *map(_picture_mark, pictures),
+        *([f"[另有 {len(pictures) - MOST_PICTURES} 张图片未经审核]"] if len(pictures) > MOST_PICTURES else []),
+    ]
     incoming = MessageInput(
         chat_id=message.chat.id,
         message_id=message.message_id,
         user_id=sender.id,
         username=sender.username,
         display_name=sender.full_name,
-        text="\n".join([text, *_shown_beside_the_text(message), *(f"{HIDDEN_LINK_MARK} {link}" for link in _hidden_links(message))]).strip("\n"),
+        text="\n".join(lines).strip("\n"),
+        pictures=tuple(picture.file_id for picture in pictures[:MOST_PICTURES]),
         media_type=message.content_type if message.content_type != "text" else None,
     )
     return replace(incoming, revision=service.repository.register_message_revision(

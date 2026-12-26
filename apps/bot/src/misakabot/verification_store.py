@@ -944,6 +944,10 @@ class VerificationStore(MembershipEvents, ABC):
     def forget_refused_hold(self, chat_id: int, user_id: int, token_hash: str) -> None:
         _ = self._change(chat_id, user_id, lambda record, _: flow.forget_hold(record, token_hash))
 
+    def forget_banned_hold(self, chat_id: int, user_id: int, token_hash: str) -> None:
+        """It was in force until the Bot banned the member."""
+        _ = self._change(chat_id, user_id, lambda record, _: flow.end_hold(record, token_hash))
+
     def confirm_verification_hold(self, chat_id: int, user_id: int, token_hash: str) -> None:
         """Telegram accepted the restriction recorded last."""
         _ = self._change(chat_id, user_id, lambda record, _: flow.confirm_hold(record, token_hash))

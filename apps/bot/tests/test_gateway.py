@@ -3,7 +3,10 @@ from __future__ import annotations
 import unittest
 import tempfile
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
@@ -11,6 +14,7 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.methods import ApproveChatJoinRequest, GetChatMember
 from aiogram.types import ChatMemberMember, User
 
+from misakabot.domain import MAX_PICTURE_BYTES, Picture
 from misakabot.gateway import AiogramGateway, is_active_chat_member
 from misakabot.repository import AuditRepository
 
@@ -394,3 +398,22 @@ class GroupChallengeOrphanGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(repository.due_message_deletions((now + timedelta(seconds=65)).isoformat()), [(-100, 77)])
             for task in list(gateway._background_tasks):
                 task.cancel()
+
+
+class PictureDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_small_pictures_are_read(self) -> None:
+        jpeg, png, webp = b"\xff\xd8\xff1", b"\x89PNG\r\n\x1a\n1", b"RIFF0000WEBP1"
+        big = jpeg + b"0" * MAX_PICTURE_BYTES
+        for data, size, expected in (
+            (jpeg, 4, "image/jpeg"), (png, None, "image/png"), (webp, 13, "image/webp"),
+            (b"%PDF-1.7", 8, None), (b"", 0, None), (big, None, None), (jpeg, MAX_PICTURE_BYTES + 1, None),
+        ):
+            with self.subTest(data=data[:8], size=size):
+                bot = SimpleNamespace(
+                    get_file=AsyncMock(return_value=SimpleNamespace(file_path="p", file_size=size)),
+                    download_file=AsyncMock(return_value=BytesIO(data)),
+                )
+                picture = await AiogramGateway(cast(Any, bot), cast(Any, None)).download_picture("x")
+                self.assertEqual(picture, None if expected is None else Picture(expected, data))
+                if size == MAX_PICTURE_BYTES + 1:
+                    bot.download_file.assert_not_awaited()

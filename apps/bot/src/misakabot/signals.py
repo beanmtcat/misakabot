@@ -53,6 +53,10 @@ PAYMENT_SERVICE_CONTEXT_RE = re.compile(
 # Put before every address that a message leads to without showing it.
 HIDDEN_LINK_MARK = "[隐藏链接]"
 HIDDEN_LINK_REASON = "含未显示网址的链接：交由语义审核"
+PICTURE_REASON = "含图片：连同图片交由语义审核"
+PICTURE_UNREAD_REASON = "有图片无法读取，未经审核"
+EDIT_STILL_WAITS_REASON = "消息曾被判定为疑似广告，之后被编辑；编辑前的内容见审计页"
+EDIT_WITHOUT_MODEL_REASON = "待复核消息被编辑，自动审核暂不可用"
 SEMANTIC_REVIEW_REASON = "潜在交易或代办服务：交由语义审核"
 FORCED_FIRST_OBSERVED_REASON = "群内首次可见发言：强制大模型审核"
 PROHIBITED_CATEGORIES: dict[str, tuple[str, ...]] = {

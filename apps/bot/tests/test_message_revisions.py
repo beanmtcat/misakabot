@@ -19,7 +19,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.types import Update
 
-from misakabot.domain import ModerationVerdict
+from misakabot.domain import ModerationVerdict, Picture
 from misakabot.gateway import AiogramGateway
 from misakabot.handlers import build_dispatcher
 from misakabot.handlers.messages import build_channel_post_router, build_message_router
@@ -71,9 +71,17 @@ class MessageRevisionTests(AuditDecisionCase):
         self.asked[text].set()
         if self.model_error is not None:
             raise self.model_error
+        shown = b" ".join(picture.data for picture in normalized.pictures).decode()
+        if "broken" in shown:
+            raise ValueError("simulated refusal of a picture")
         if text in self.gates:
             await self.gates[text].wait()
-        return ModerationVerdict("广告" in text, "ad", 0.98, (), "fixture")
+        return ModerationVerdict("广告" in text + shown, "ad", 0.98, (), "fixture")
+
+    async def _download(self, file_id: str) -> Picture | None:
+        if file_id == "gone":
+            raise RuntimeError("simulated download failure")
+        return None if file_id == "huge" else Picture("image/png", file_id.encode())
 
     async def _deliver(self, step: Step, *, by: AuditRepository | None = None, **extra: Any) -> None:
         text, after, number = step
@@ -94,7 +102,7 @@ class MessageRevisionTests(AuditDecisionCase):
 
         gateway = SimpleNamespace(
             is_group_administrator=AsyncMock(side_effect=self.lookup_error, return_value=self.is_admin),
-            send_moderation_review=send_card, delete_message=delete,
+            send_moderation_review=send_card, delete_message=delete, download_picture=self._download,
         )
         service = ModerationService(
             by or self._another_repository(), cast(Any, gateway), cast(Any, SimpleNamespace(judge=self._judge)))
@@ -228,7 +236,71 @@ class MessageRevisionTests(AuditDecisionCase):
         self.assertIn("尚未完成自动审核", str(shown["signals"]))
         self.gates[edit[0]].set()
         await late
-        self.assertEqual((self._state(), self._context()), (("allow", "not_required"), edit[0]))
+        self.assertEqual((self._state(), self._context()), (("needs_review", "pending"), None))
+        self.assertEqual((await self._page("restore"))[0], 200)
+
+    async def test_changing_an_advertisement_is_no_way_out(self) -> None:
+        for later in (CLEAN, "大家好", ""):
+            with self.subTest(later=later):
+                self._begin()
+                self._seen_before()
+                await self._deliver((AD, -1, 100))
+                for number in range(2):
+                    await self._deliver((f"{later}{number}", 5 + number, 101 + number))
+                    self.assertEqual((self._state(), self._context()), (("needs_review", "pending"), None))
+                row = self._row()
+                self.assertEqual((row["raw_text"], row["flagged_text"]), (f"{later}1", AD))
+                self.assertEqual(self.cards[int(row["review_message_id"])], f"{later}1")
+                shown = await self._shown("review")
+                assert shown is not None
+                self.assertEqual(shown["flagged_text"], AD)
+                self.assertIn("编辑前的内容", str(shown["signals"]))
+                self.assertEqual((await self._page("restore", shown))[0], 200)
+                await self._deliver(("你好", 9, 109))  # decided about: an edit is like any other message
+                self.assertEqual((self._state(), self._row()["flagged_text"]), (("allow", "not_required"), None))
+
+    async def test_pictures_are_reviewed(self) -> None:
+        def photo(name: str) -> list[dict[str, Any]]:
+            return [{"file_id": f"{name} {side}", "file_unique_id": f"{name} {side}", "width": side, "height": 9}
+                    for side in (90, 1280, 2560)]
+
+        file = {"file_id": "x", "file_unique_id": "x", "mime_type": "video/mp4"}
+        moving = {**file, "width": 1, "height": 1, "duration": 1, "thumbnail": photo("广告")[0]}
+        origin = {"type": "hidden_user", "sender_user_name": "x", "date": int(self.sent.timestamp())}
+        for name, extra, expected in (
+            ("advertisement", {"photo": photo("广告")}, True),
+            ("ordinary", {"photo": photo("cat")}, False),
+            ("image file", {"document": {**file, "file_id": "广告", "mime_type": "image/png"}}, True),
+            ("preview", {"document": {**file, "thumbnail": photo("广告")[0]}}, True),
+            ("video", {"video": moving}, True),
+            ("quoted", {"text": "?", "external_reply": {"origin": origin, "photo": photo("广告")}}, True),
+            ("rich", {"rich_message": {"blocks": [
+                {"type": "collage", "blocks": [{"type": "photo", "photo": photo("cat")}, {"type": "photo", "photo": photo("广告")}]},
+            ]}}, True),
+            ("unreadable", {"photo": [{**photo("x")[0], "file_id": "gone"}]}, False),
+            ("too large", {"photo": [{**photo("x")[0], "file_id": "huge"}]}, False),
+            ("refused, clean text", {"caption": CLEAN, "photo": photo("broken")}, False),
+            ("refused, bad text", {"caption": AD, "photo": photo("broken")}, True),
+        ):
+            for first in (True, False):
+                with self.subTest(name=name, first=first):
+                    self._begin()
+                    if not first:
+                        self._seen_before()
+                    await self._deliver(("", -1, 100), **{"text": None, **extra})
+                    self.assertEqual(self._state(), ("needs_review", "pending") if expected else ("allow", "not_required"))
+                    self.assertEqual("无法读取" in str((await self._shown() or {})["signals"]),
+                                     name in {"unreadable", "too large"} or name.startswith("refused"))
+        # Another picture with the same words is an edit; what is not looked at is said.
+        self._begin()
+        self._seen_before()
+        await self._deliver(("", -1, 100), text=None, photo=photo("cat"))
+        await self._deliver(("", 5, 101), text=None, photo=photo("广告"))
+        self.assertEqual(self._state(), ("needs_review", "pending"))
+        self._begin()
+        blocks = [{"type": "photo", "photo": photo(f"cat{number}")} for number in range(12)]
+        await self._deliver(("", -1, 100), text=None, rich_message={"blocks": blocks})
+        self.assertIn("[另有 2 张图片未经审核]", self._row()["raw_text"])
 
     async def test_late_result_does_not_undo_a_decision_about_the_same_text(self) -> None:
         for kind, action in product((AD, CLEAN), ("confirm-ban", "restore")):
@@ -272,16 +344,14 @@ class MessageRevisionTests(AuditDecisionCase):
                 self.assertEqual(self.calls, [BAN] if at == BAN else [BAN, DELETE])
                 self.assertTrue(self.banned and self.repo.is_user_blocked(MEMBER))
                 in_review = await self._shown("review")
-                self.assertEqual("仍需单独审核" in answer, kind == "review")
+                self.assertEqual("仍需单独审核" in answer, kind != "judging")
                 self.assertEqual("正在自动审核" in answer, kind == "judging")
-                self.assertEqual("已自动放行；该用户仍被封禁" in answer and "/unban" in answer, kind == "allowed")
-                self.assertEqual(in_review is not None, kind != "allowed")
+                self.assertIsNotNone(in_review)  # also a harmless edit: it was an advertisement
                 if kind == "judging":
                     self.gates[edit[0]].set()
                     await running[0]
-                if kind != "allowed":
-                    self.assertEqual(self.cards[int(self._row()["review_message_id"])], edit[0])
-                # The ban for the old text stays visible and can be lifted, also where the new one was allowed.
+                self.assertEqual(self.cards[int(self._row()["review_message_id"])], edit[0])
+                # The ban for the old text stays visible and can be lifted, also where the new one is harmless.
                 shown = await self._shown()
                 assert shown is not None
                 self.assertEqual((shown["ban_carried_out"], shown["raw_text"]), (1, edit[0]))
@@ -291,7 +361,7 @@ class MessageRevisionTests(AuditDecisionCase):
                 self.assertFalse(self.repo.is_user_blocked(MEMBER))
                 self.assertEqual(self._row()["ban_carried_out"], 0)
 
-    async def test_allowed_edit_after_a_partial_ban_still_shows_the_ban(self) -> None:
+    async def test_harmless_edit_after_a_partial_ban_still_shows_the_ban(self) -> None:
         await self._deliver((f"{AD} 0", -1, 100))
         old = await self._shown()
         self.fails = {DELETE: REFUSED}
@@ -302,7 +372,7 @@ class MessageRevisionTests(AuditDecisionCase):
         self.assertTrue(self.banned)
         shown = await self._shown()
         assert shown is not None
-        self.assertEqual((shown["action"], shown["ban_carried_out"], shown["member_blocked"]), ("allow", 1, 1))
+        self.assertEqual((shown["action"], shown["ban_carried_out"], shown["member_blocked"]), ("needs_review", 1, 1))
         self.assertEqual((await self._page("restore", shown))[0], 200)
         self.assertFalse(self.banned)
 
@@ -384,7 +454,8 @@ class MessageRevisionTests(AuditDecisionCase):
                 self._seen_before()
                 await self._deliver((words, -1, 100), **extra)
                 self.assertEqual(self._state(), ("needs_review", "pending"))
-                self.assertEqual(self._row()["raw_text"], f"{words}\n[隐藏链接] {url}")
+                self.assertEqual(self._row()["raw_text"],
+                    f"{words}\n[隐藏链接] {url}" + ("\n[图片 #nbgchgae]" if name == "caption" else ""))
                 self.assertIsNone(self._context())
         self._begin()
         self._seen_before()
@@ -409,6 +480,12 @@ class MessageRevisionTests(AuditDecisionCase):
             ("地点", {"venue": {"location": {"latitude": 1, "longitude": 1}, "title": AD, "address": "x"}}),
             ("文件", {"document": {**file, "file_name": f"{AD}.pdf"}}),
             ("音频", {"audio": {**file, "duration": 1, "title": AD}}),
+            ("清单", {"checklist": {"title": "?", "tasks": [{"id": 1, "text": AD}]}}),
+            ("富文本", {"rich_message": {"blocks": [
+                {"type": "paragraph", "text": "x" * 9000},
+                {"type": "list", "items": [{"label": "-", "blocks": [
+                    {"type": "paragraph", "text": [{"type": "bold", "text": AD[:6]}, AD[6:]]}]}]},
+            ]}}),
             ("引用其他聊天", {"text": "?", "external_reply": {"origin": origin}, "quote": {"text": AD, "position": 0}}),
         ):
             with self.subTest(kind=kind):
@@ -526,7 +603,7 @@ class MessageRevisionTests(AuditDecisionCase):
         self.assertEqual(self.repo.prune_message_revisions((now - timedelta(days=30)).isoformat()), 0)
         self.assertEqual(self.repo.prune_message_revisions((now + timedelta(minutes=1)).isoformat()), 1)
         await self._deliver((CLEAN, 5, 101))
-        self.assertEqual((self._row()["raw_text"], self._context()), (CLEAN, CLEAN))
+        self.assertEqual((self._row()["raw_text"], self._state()), (CLEAN, ("needs_review", "pending")))
 
 
 @requires_postgres

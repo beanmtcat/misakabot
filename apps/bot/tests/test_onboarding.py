@@ -941,6 +941,23 @@ class OnboardingServiceTests(unittest.TestCase):
                     expected = "永久封禁" if hours == 0 else "封禁 3 小时"
                     self.assertIn(expected, gateway.replaced_group_verifications[-1][2])
 
+    def test_member_who_was_banned_with_the_question_open_is_held_again(self) -> None:
+        member = (-100123, 42)
+        joined = DirectJoinInput(*member, joined_at=datetime.now(timezone.utc) - timedelta(minutes=10))
+        with patch.object(self.gateway, "send_group_vps_challenge", side_effect=RuntimeError("refused")):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(self.service.start_direct_join(joined))
+        self.assertEqual(self.gateway.restricted, [member])
+        self.repository.block_user(42, "test", datetime.now(timezone.utc).isoformat())
+        asyncio.run(self.service.start_direct_join(joined))  # Telegram reports it again
+        self.assertEqual(self.gateway.banned, [member])
+        del self.gateway.muted_until[member]  # as a ban does
+        _ = self.repository.unblock_user(42)
+        self.gateway.group_members.add(member)
+        asyncio.run(self.service.resume_undelivered_group_challenges(frozenset({-100123})))
+        self.assertEqual(self.gateway.restricted, [member, member])
+        self.assertEqual((len(self.gateway.group_challenges), self.gateway.muted_until), (1, {member: FOREVER}))
+
     def test_verified_join_does_not_receive_a_duplicate_direct_join_challenge(self) -> None:
         pending = asyncio.run(self.service.start(self.request))
         token = parse_qs(urlparse(pending.callback_data or "").query)["session"][0]

@@ -1,9 +1,11 @@
 import asyncio
 import json
 import unittest
+from dataclasses import replace
 
 import httpx
 
+from misakabot.domain import Picture
 from misakabot.llm import KimiCodingGroupReplyClient, KimiCodingModerationClient, telegram_plain_text
 from misakabot.normalizer import normalize_message
 from misakabot.signals import detect_suspicion
@@ -19,6 +21,24 @@ class KimiModerationClientTests(unittest.TestCase):
         )
         message = normalize_message("普通消息")
         return asyncio.run(client.judge(message, detect_suspicion(message)))
+
+    def test_pictures_are_sent_with_the_text(self) -> None:
+        sent = []
+
+        def answer(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"is_ad": true, "confidence": 0.9}'}}]})
+
+        client = KimiCodingModerationClient(api_key="test-key", model="m", transport=httpx.MockTransport(answer))
+        message = normalize_message("看图")
+        for pictures in ((), (Picture("image/png", b"one"), Picture("image/jpeg", b"two"))):
+            _ = asyncio.run(client.judge(replace(message, pictures=pictures), detect_suspicion(message)))
+        (plain_rules, plain), (rules, content) = ([part["content"] for part in body["messages"]] for body in sent)
+        self.assertEqual(json.loads(plain)["raw_text"], "看图")
+        self.assertEqual(content[0], {"type": "text", "text": plain})
+        self.assertEqual([part["image_url"]["url"] for part in content[1:]],
+                         ["data:image/png;base64,b25l", "data:image/jpeg;base64,dHdv"])
+        self.assertTrue("图片" in rules and rules.startswith(plain_rules))
 
     def test_null_or_non_string_category_falls_back_without_losing_verdict(self) -> None:
         for category in (None, 42, [], {}):

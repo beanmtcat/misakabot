@@ -234,6 +234,8 @@ class AuditRepository(VerificationStore):
                 _ = connection.execute(
                     "ALTER TABLE moderation_events ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 0"
                 )
+            if "flagged_text" not in moderation_columns:
+                _ = connection.execute("ALTER TABLE moderation_events ADD COLUMN flagged_text TEXT")
             if "review_claim" not in moderation_columns:
                 _ = connection.execute("ALTER TABLE moderation_events ADD COLUMN review_claim TEXT")
             _ = connection.execute(
@@ -1022,6 +1024,12 @@ class AuditRepository(VerificationStore):
                     END,
                     decision_version=moderation_events.decision_version + 1,
                     review_claim=NULL,
+                    flagged_text=CASE
+                        WHEN moderation_events.review_status NOT IN ('pending', 'resolving') THEN NULL
+                        WHEN moderation_events.raw_text <> excluded.raw_text
+                        THEN COALESCE(moderation_events.flagged_text, moderation_events.raw_text)
+                        ELSE moderation_events.flagged_text
+                    END,
                     updated_at=excluded.updated_at
                 WHERE moderation_events.review_status <> 'confirmed'
                   AND (
@@ -1115,7 +1123,8 @@ class AuditRepository(VerificationStore):
             _ = connection.execute(
                 """
                 UPDATE moderation_events
-                SET raw_text=%s, normalized_text=%s, urls_json=%s, signals_json=%s, verdict_json=NULL,
+                SET flagged_text=COALESCE(flagged_text, raw_text), raw_text=%s, normalized_text=%s, urls_json=%s,
+                    signals_json=%s, verdict_json=NULL,
                     review_status=%s, content_version=content_version+1, decision_version=decision_version+1,
                     review_message_id=NULL, review_claim=NULL, updated_at=%s
                 WHERE chat_id=%s AND message_id=%s AND action=%s AND review_status IN (%s, %s) AND raw_text<>%s
@@ -4299,6 +4308,7 @@ CREATE TABLE IF NOT EXISTS moderation_events (
     ban_carried_out INTEGER NOT NULL DEFAULT 0,
     decision_version INTEGER NOT NULL DEFAULT 0,
     review_claim TEXT,
+    flagged_text TEXT,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     UNIQUE(chat_id, message_id)
@@ -4756,6 +4766,7 @@ class PostgresAuditRepository(AuditRepository):
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS ban_carried_out INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS decision_version INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS review_claim TEXT",
+                "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS flagged_text TEXT",
                 "ALTER TABLE member_first_observations ADD COLUMN IF NOT EXISTS message_id BIGINT",
                 "ALTER TABLE member_joins ADD COLUMN IF NOT EXISTS reported INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_remaining_seconds INTEGER",

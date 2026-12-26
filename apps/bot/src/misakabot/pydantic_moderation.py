@@ -7,11 +7,11 @@ import json
 import logging
 from time import monotonic
 
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, BinaryContent, UsageLimits
 
 from .ai_models import ModelBundle, build_structured_agent
 from .domain import ModerationVerdict, NormalizedMessage, SuspicionSignals
-from .llm import ModerationResponse
+from .llm import PICTURE_INSTRUCTIONS, ModerationResponse
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -79,7 +79,10 @@ class PydanticModerationClient:
         )
         async with asyncio.timeout(self.total_budget_seconds):
             result = await self.agent.run(
-                payload,
+                [
+                    payload, PICTURE_INSTRUCTIONS,
+                    *(BinaryContent(picture.data, media_type=picture.media_type) for picture in message.pictures),
+                ] if message.pictures else payload,
                 model_settings=self.bundle.model_settings,
                 usage_limits=UsageLimits(request_limit=2, tool_calls_limit=0),
             )

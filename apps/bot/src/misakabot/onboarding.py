@@ -228,6 +228,11 @@ class OnboardingService:
                 logger.info("onboarding.blocked_removal_not_needed chat_id=%s user_id=%s", chat_id, user_id)
                 return False
             await self.gateway.ban_member(chat_id, user_id)
+            # That took the place of our restriction. Whoever is unblocked and comes back while the
+            # question is still open must be held again, not be taken for released by somebody.
+            held = self.repository.group_challenge_snapshot(chat_id, user_id)
+            if held is not None and held.token_hash is not None:
+                self.repository.forget_banned_hold(chat_id, user_id, held.token_hash)
         logger.warning("onboarding.blocked_member_banned chat_id=%s user_id=%s", chat_id, user_id)
         return True
 

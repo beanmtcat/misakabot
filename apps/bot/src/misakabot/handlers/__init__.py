@@ -46,6 +46,7 @@ def build_dispatcher(
         release_member=getattr(service.gateway, "release_member", None),
         is_member_unrestricted=getattr(service.gateway, "is_member_unrestricted", None),
         active_mute_until=getattr(service.gateway, "active_mute_until", None),
+        download_picture=getattr(service.gateway, "download_picture", None),
     )
     dispatcher = Dispatcher()
     # Commands and service messages must precede the catch-all moderation handler.

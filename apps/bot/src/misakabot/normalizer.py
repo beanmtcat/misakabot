@@ -19,6 +19,17 @@ def _compact_text(text: str) -> tuple[str, bool]:
     return SEPARATOR_RE.sub("", without_invisible), had_invisible_chars
 
 
+def picture_type(data: bytes) -> str | None:
+    """By the content, as senders choose names and types of files themselves."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def normalize_message(text: str | None, sender_name: str | None = None) -> NormalizedMessage:
     raw_text = text or ""
     raw_sender_name = sender_name or ""

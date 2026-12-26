@@ -82,6 +82,8 @@ class MessageInput:
     display_name: str | None = None
     media_type: str | None = None
     sent_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Telegram's file IDs of the pictures in it, for ``TelegramGateway.download_picture``.
+    pictures: tuple[str, ...] = ()
     # Which text of the message this is, from ``register_message_revision``. 0: outdated on arrival.
     revision: int | None = None
 
@@ -114,6 +116,16 @@ class JoinVerificationOutcome:
     reason: str
 
 
+MAX_PICTURE_BYTES = 5_000_000
+PICTURE_TIMEOUT_SECONDS = 15
+
+
+@dataclass(frozen=True)
+class Picture:
+    media_type: str
+    data: bytes = field(repr=False)
+
+
 @dataclass(frozen=True)
 class NormalizedMessage:
     raw_text: str
@@ -123,6 +135,7 @@ class NormalizedMessage:
     had_invisible_chars: bool
     sender_name_raw: str = ""
     normalized_sender_name: str = ""
+    pictures: tuple[Picture, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -292,4 +305,6 @@ class ReplyRequest:
     dmit_allowed: bool = False
     # Pre-bound to the sender and the time they asked for. None hides the tool.
     self_mute: Callable[[], Awaitable[str]] | None = None
+    # Where each one comes from, and the picture.
+    pictures: tuple[tuple[str, Picture], ...] = field(default=(), repr=False)
     now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

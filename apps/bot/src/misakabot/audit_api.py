@@ -221,7 +221,7 @@ def create_app(
             SELECT id, chat_id, message_id, user_id, username, raw_text, normalized_text,
                    urls_json, signals_json, verdict_json, action, review_status,
                    reviewed_by_user_id, reviewed_at, created_at, updated_at,
-                   content_version, ban_carried_out, decision_version,
+                   content_version, ban_carried_out, decision_version, flagged_text,
                    CASE WHEN EXISTS (
                        SELECT 1 FROM blocked_indicators WHERE indicator_type='telegram_user_id'
                          AND indicator_value=CAST(moderation_events.user_id AS TEXT)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -35,7 +36,7 @@ from misakabot.ai_models import (
 from misakabot.audit_api import create_app
 from misakabot.config import Settings
 from misakabot.context_builder import ContextBuilder
-from misakabot.domain import Action, MessageInput, ReplyRequest, ReviewStatus
+from misakabot.domain import Action, MessageInput, Picture, ReplyRequest, ReviewStatus
 from misakabot.gateway import AiogramGateway
 from misakabot.handlers import build_dispatcher
 from misakabot.llm import RuleBasedModerationClient
@@ -603,6 +604,18 @@ class PydanticAgentToolAndOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(verdict.is_ad)
         self.assertEqual(verdict.confidence, 0.91)
         self.assertEqual(verdict.category, "commercial_service")
+
+        # Pictures go along with the text.
+        seen: list[object] = []
+
+        def looking(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.extend(getattr(messages[-1].parts[-1], "content"))
+            return mod_model(messages, info)
+
+        looking_client = PydanticModerationClient(dataclasses.replace(bundle, model=FunctionModel(looking)))
+        _ = await looking_client.judge(
+            dataclasses.replace(msg, pictures=(Picture("image/png", b"one"),)), detect_suspicion(msg))
+        self.assertEqual((len(seen), getattr(seen[2], "data"), getattr(seen[2], "media_type")), (3, b"one", "image/png"))
 
         # Verify ModerationService still fails open when PydanticModerationClient raises
         def failing_mod(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

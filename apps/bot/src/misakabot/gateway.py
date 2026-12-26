@@ -18,7 +18,18 @@ from aiogram.exceptions import (
 )
 from aiogram.types import ChatMemberUnion, InlineKeyboardButton, InlineKeyboardMarkup
 
-from .domain import FOREVER, MAX_MUTE_MINUTES, MIN_MUTE_MINUTES, MuteLimitError, MuteMinutes, is_mute_length
+from .domain import (
+    FOREVER,
+    MAX_MUTE_MINUTES,
+    MAX_PICTURE_BYTES,
+    MIN_MUTE_MINUTES,
+    PICTURE_TIMEOUT_SECONDS,
+    MuteLimitError,
+    MuteMinutes,
+    Picture,
+    is_mute_length,
+)
+from .normalizer import picture_type
 from .onboarding import OnboardingService
 from .repository import AuditRepository
 
@@ -85,6 +96,17 @@ class AiogramGateway:
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._admin_cache: dict[tuple[int, int], tuple[bool, float]] = {}
         self._challenge_member_labels: dict[tuple[int, int, int], str] = {}
+
+    async def download_picture(self, file_id: str) -> Picture | None:
+        """A small picture for the review; None if it is something else or too large."""
+        async with asyncio.timeout(PICTURE_TIMEOUT_SECONDS):
+            file = await self.bot.get_file(file_id)
+            if file.file_path is None or (file.file_size or 0) > MAX_PICTURE_BYTES:
+                return None
+            content = await self.bot.download_file(file.file_path)
+        data = b"" if content is None else content.read(MAX_PICTURE_BYTES + 1)
+        media_type = picture_type(data)
+        return None if media_type is None or len(data) > MAX_PICTURE_BYTES else Picture(media_type, data)
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
         for key in [item for item in self._challenge_member_labels if item[:2] == (chat_id, message_id)]:
