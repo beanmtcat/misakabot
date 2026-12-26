@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from typing import cast
 
 from aiogram import Router
-from aiogram.types import Chat, InlineKeyboardMarkup, Message, MessageEntity, Update
+from aiogram.types import (
+    Audio, Chat, Contact, Document, InlineKeyboardMarkup, Message, MessageEntity, Poll, Update, Venue,
+)
 
 from ..domain import Action, MessageInput, ModerationOutcome
 from ..group_reply import GroupReplyService
@@ -14,7 +16,7 @@ from ..lottery import LotteryService, is_lottery_chatter
 from ..onboarding import OnboardingService
 from ..service import ModerationService
 from ..signals import HIDDEN_LINK_MARK
-from .commands import is_management_command
+from .commands import is_management_command, personal_memory_arguments
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -117,6 +119,29 @@ def _hidden_links(message: Message) -> list[str]:
     return list(dict.fromkeys(links))
 
 
+def _shown_beside_the_text(message: Message) -> list[str]:
+    """What else of a message can be read in the group: Telegram keeps it apart from text and caption."""
+    parts: list[tuple[str, list[str | None]]] = []
+    poll: Poll | None = getattr(message, "poll", None)
+    if poll is not None:
+        parts.append(("投票", [poll.question, *(option.text for option in poll.options), poll.explanation]))
+    contact: Contact | None = getattr(message, "contact", None)
+    if contact is not None:
+        parts.append(("联系人", [contact.first_name, contact.last_name, contact.phone_number]))
+    venue: Venue | None = getattr(message, "venue", None)
+    if venue is not None:
+        parts.append(("地点", [venue.title, venue.address]))
+    document: Document | None = getattr(message, "document", None)
+    if document is not None:
+        parts.append(("文件", [document.file_name]))
+    audio: Audio | None = getattr(message, "audio", None)
+    if audio is not None:
+        parts.append(("音频", [audio.title, audio.performer, audio.file_name]))
+    if getattr(message, "external_reply", None) is not None and message.quote is not None:
+        parts.append(("引用其他聊天", [message.quote.text]))
+    return [f"[{kind}] {' / '.join(filter(None, words))}" for kind, words in parts if any(words)]
+
+
 def _shows(words: str, url: str) -> bool:
     def bare(value: str) -> str:
         return value.strip().casefold().removeprefix("https://").removeprefix("http://").rstrip("/")
@@ -137,7 +162,7 @@ def _received(
         user_id=sender.id,
         username=sender.username,
         display_name=sender.full_name,
-        text="\n".join([text, *(f"{HIDDEN_LINK_MARK} {link}" for link in _hidden_links(message))]).strip("\n"),
+        text="\n".join([text, *_shown_beside_the_text(message), *(f"{HIDDEN_LINK_MARK} {link}" for link in _hidden_links(message))]).strip("\n"),
         media_type=message.content_type if message.content_type != "text" else None,
     )
     return replace(incoming, revision=service.repository.register_message_revision(
@@ -309,6 +334,10 @@ def build_message_router(
                         message.message_id,
                         error,
                     )
+                return
+            memory_arguments = personal_memory_arguments(message, replies.bot_username)
+            if memory_arguments is not None:
+                await replies.handle_personal_memory_command(message, memory_arguments)
                 return
             if (
                 lottery is not None

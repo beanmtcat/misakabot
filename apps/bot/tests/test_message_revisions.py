@@ -60,6 +60,7 @@ class MessageRevisionTests(AuditDecisionCase):
         self.cards: dict[int, str] = {}  # card: the text it was sent for
         self.removed: list[int] = []
         self.answered: list[str] = []
+        self.remembered: list[str] = []
         self.is_admin = False
         self.model_error: Exception | None = None
         self.lookup_error: Exception | None = None
@@ -88,6 +89,9 @@ class MessageRevisionTests(AuditDecisionCase):
         async def answer(message: Any) -> None:
             self.answered.append(message.text)
 
+        async def remember(message: Any, arguments: str) -> None:
+            self.remembered.append(arguments)
+
         gateway = SimpleNamespace(
             is_group_administrator=AsyncMock(side_effect=self.lookup_error, return_value=self.is_admin),
             send_moderation_review=send_card, delete_message=delete,
@@ -99,7 +103,7 @@ class MessageRevisionTests(AuditDecisionCase):
         _ = dispatcher.include_router(build_message_router(
             service, OnboardingService(service.repository, cast(Any, gateway)), frozenset({CHAT}),
             cast(Any, SimpleNamespace(
-                handle=answer, bot_username="TestBot", addressed_memory_action=Mock(return_value=None))),
+                handle=answer, handle_personal_memory_command=remember, bot_username="TestBot", addressed_memory_action=Mock(return_value=None))),
         ))
         sent = int(self.sent.timestamp())
         message = {
@@ -388,6 +392,66 @@ class MessageRevisionTests(AuditDecisionCase):
         self.assertEqual((self._state(), self._context()), (("allow", "not_required"), words))
         await self._deliver((words, 5, 101), entities=link)  # the same words, but now they lead somewhere
         self.assertEqual((self._state(), self._context()), (("needs_review", "pending"), None))
+
+    async def test_what_is_shown_beside_the_text_is_reviewed(self) -> None:
+        origin = {"type": "hidden_user", "sender_user_name": "x", "date": int(self.sent.timestamp())}
+        file = {"file_id": "x", "file_unique_id": "x"}
+        for kind, extra in (
+            ("投票", {"poll": {
+                "id": "1", "question": AD, "options": [{"text": "a", "voter_count": 0, "persistent_id": "1"}],
+                "total_voter_count": 0, "is_closed": False, "is_anonymous": True, "type": "regular",
+                "allows_multiple_answers": False, "allows_revoting": False, "members_only": False}}),
+            ("投票", {"poll": {
+                "id": "1", "question": "?", "options": [{"text": AD, "voter_count": 0, "persistent_id": "1"}],
+                "total_voter_count": 0, "is_closed": False, "is_anonymous": True, "type": "regular",
+                "allows_multiple_answers": False, "allows_revoting": False, "members_only": False}}),
+            ("联系人", {"contact": {"phone_number": "1", "first_name": AD}}),
+            ("地点", {"venue": {"location": {"latitude": 1, "longitude": 1}, "title": AD, "address": "x"}}),
+            ("文件", {"document": {**file, "file_name": f"{AD}.pdf"}}),
+            ("音频", {"audio": {**file, "duration": 1, "title": AD}}),
+            ("引用其他聊天", {"text": "?", "external_reply": {"origin": origin}, "quote": {"text": AD, "position": 0}}),
+        ):
+            with self.subTest(kind=kind):
+                self._begin()
+                self._seen_before()
+                await self._deliver((AD, -1, 100), **{"text": None, **extra})
+                self.assertEqual(self._state(), ("needs_review", "pending"))
+                self.assertIn(f"[{kind}] ", self._row()["raw_text"])
+                self.assertIn(AD, self._row()["raw_text"])
+
+    async def test_personal_memory_command_is_reviewed_first(self) -> None:
+        photo = [{"file_id": "x", "file_unique_id": "x", "width": 1, "height": 1}]
+        for command in ("/my_memory", "/my_memory@TestBot", "/MY_MEMORY remember"):
+            for extra in ({}, {"text": None, "caption": f"{command} {AD}", "photo": photo}):
+                with self.subTest(command=command, extra=extra):
+                    self._begin()
+                    self._seen_before()
+                    await self._deliver((f"{command} {AD}", -1, 100), **extra)
+                    self.assertEqual((self._state(), self.remembered), (("needs_review", "pending"), []))
+        for text, expected in (("/my_memory", ""), ("/my_memory remember 我喜欢猫", "remember 我喜欢猫")):
+            self._begin()
+            await self._deliver((text, -1, 100))
+            self.assertEqual((self._state()[0], self.remembered, self.answered), ("allow", [expected], []))
+        self._begin()
+        await self._deliver(("/my_memory@OtherBot list", -1, 100))
+        self.assertEqual(self.remembered, [])
+
+    async def test_personal_memory_command_works_with_the_whole_dispatcher(self) -> None:
+        gateway = Mock(is_group_administrator=AsyncMock(return_value=False), send_moderation_review=AsyncMock(return_value=50))
+        repo = self._another_repository()
+        service = ModerationService(repo, gateway, cast(Any, SimpleNamespace(judge=self._judge)))
+        session = AsyncMock(spec=BaseSession)
+        bot = Bot("123456:offline-test-token", session=session)
+        dispatcher = build_dispatcher(
+            bot, service, OnboardingService(repo, gateway), frozenset({CHAT}), frozenset(), bot_username="TestBot")
+        for number, words in enumerate(("我喜欢猫", AD)):
+            _ = await dispatcher.feed_update(bot, Update.model_validate({"update_id": number, "message": {
+                "message_id": 200 + number, "date": int(self.sent.timestamp()), "text": f"/my_memory remember {words}",
+                "chat": {"id": CHAT, "type": "supergroup"}, "from": {"id": MEMBER, "is_bot": False, "first_name": "M"}}}))
+        saved = repo.list_memories(CHAT, scope="user", user_id=MEMBER, status="confirmed",
+                                   now_iso=datetime.now(timezone.utc).isoformat(), limit=20)
+        self.assertEqual([memory.content for memory in saved], ["我喜欢猫"])
+        gateway.send_moderation_review.assert_awaited_once()
 
     async def test_address_that_is_shown_is_nothing_special(self) -> None:
         self._seen_before()

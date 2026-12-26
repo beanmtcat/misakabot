@@ -26,15 +26,26 @@ SINGAPORE_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Singapore")
 MANAGEMENT_COMMANDS = frozenset({"audit", "unban", "join_guard", "memory", "group_memory", "summary", "lottery"})
 
 
-def is_management_command(message: Message, bot_username: str | None) -> bool:
-    """Recognize this Bot's admin-only commands, including ``/cmd@ThisBot``."""
+def _command(message: Message, bot_username: str | None) -> tuple[str, str]:
+    """The command for this Bot that a message or caption begins with, and what follows it."""
     parts = (message.text or message.caption or "").split(maxsplit=1)
     if not parts or not parts[0].startswith("/"):
-        return False
+        return "", ""
     command, _, mention = parts[0][1:].partition("@")
     if mention and (not bot_username or mention.casefold() != bot_username.casefold()):
-        return False
-    return command.casefold() in MANAGEMENT_COMMANDS
+        return "", ""
+    return command.casefold(), parts[1] if len(parts) == 2 else ""
+
+
+def is_management_command(message: Message, bot_username: str | None) -> bool:
+    """Recognize this Bot's admin-only commands, including ``/cmd@ThisBot``."""
+    return _command(message, bot_username)[0] in MANAGEMENT_COMMANDS
+
+
+def personal_memory_arguments(message: Message, bot_username: str | None) -> str | None:
+    """What follows /my_memory. Everybody may use it, so it is carried out only after the review."""
+    command, arguments = _command(message, bot_username)
+    return arguments if command == "my_memory" else None
 
 
 def format_join_guard_expiry(defense_until: datetime | None) -> str:
@@ -289,19 +300,6 @@ def build_command_router(
 
     _ = router.callback_query.register(reject_legacy_unmute_button, F.data.startswith("admin_unmute:"))
     _ = router.callback_query.register(unmute_member_button, F.data.startswith(MUTE_RELEASE_CALLBACK_PREFIX))
-
-    async def my_memory_command(message: Message) -> None:
-        if (
-            message.from_user is None
-            or message.from_user.is_bot
-            or message.chat.type not in {"group", "supergroup"}
-            or message.chat.id not in allowed_group_ids
-        ):
-            return
-        raw_args = ((message.text or "").split(maxsplit=1)[1:] or [""])[0]
-        await replies.handle_personal_memory_command(message, raw_args)
-
-    _ = router.message.register(my_memory_command, Command("my_memory"))
 
     async def group_memory_command(message: Message) -> None:
         if (
