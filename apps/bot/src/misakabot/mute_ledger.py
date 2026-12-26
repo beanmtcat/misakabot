@@ -46,7 +46,8 @@ from .domain import (
     OnboardingState,
     is_mute_length,
 )
-from .repository import AuditRepository, database_integer
+from .database import database_integer
+from .repository import AuditRepository
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())

@@ -37,7 +37,7 @@ class _Connection:
 
     def execute(self, sql: str, parameters: object = ()) -> _Cursor:
         self.executed.append((sql, parameters))
-        return _Cursor((42,)) if "SELECT id FROM moderation_events" in sql else _Cursor()
+        return _Cursor((42, 1)) if "SELECT id, content_version FROM moderation_events" in sql else _Cursor()
 
     def commit(self) -> None:
         self.committed = True

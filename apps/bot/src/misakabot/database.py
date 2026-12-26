@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, LiteralString, Protocol, TypeGuard
 
 if TYPE_CHECKING:
@@ -158,3 +159,22 @@ class PostgresConnection:
 
     def close(self) -> None:
         self._connection.close()
+
+
+def database_integer(value: object) -> int:
+    """Validate integer database fields before passing them to Telegram APIs."""
+    if isinstance(value, (int, str)):
+        return int(value)
+    raise TypeError(f"Expected an integer database field, got {type(value).__name__}")
+
+
+def optional_text(value: object) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise TypeError(f"Expected a text database field, got {type(value).__name__}")
+
+
+def optional_timestamp(value: object) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return optional_text(value)

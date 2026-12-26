@@ -188,10 +188,16 @@ class AuditApiTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.calls: list[tuple[str, int, int, int | None]] = []
 
-            async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None:
-                self.calls.append(("ban", chat_id, user_id, message_id))
+            async def ban_member(self, chat_id: int, user_id: int) -> None:
+                self.calls.append(("ban", chat_id, user_id, None))
 
-            async def restore_member(self, chat_id: int, user_id: int) -> None:
+            async def delete_message(self, chat_id: int, message_id: int) -> None:
+                self.calls.append(("delete", chat_id, 0, message_id))
+
+            async def unban_member(self, chat_id: int, user_id: int) -> None:
+                self.calls.append(("unban", chat_id, user_id, None))
+
+            async def restore_permissions(self, chat_id: int, user_id: int) -> None:
                 self.calls.append(("restore", chat_id, user_id, None))
 
         with tempfile.TemporaryDirectory() as directory:
@@ -209,13 +215,13 @@ class AuditApiTests(unittest.TestCase):
             response = client.post(
                 f"/v1/audit/events/{event_id}/confirm-ban?chat_id=-1",
                 headers=headers,
-                json={},
+                json={"content_version": 1},
             )
             stored = client.get(f"/v1/audit/events/{event_id}?chat_id=-1", headers=headers).json()
             is_blocked = repository.is_user_blocked(8)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(gateway.calls, [("ban", -1, 8, 9)])
+        self.assertEqual(gateway.calls, [("ban", -1, 8, None), ("delete", -1, 0, 9)])
         self.assertEqual(stored["action"], "permanent_ban")
         self.assertEqual(stored["reviewed_by_user_id"], 1)
         self.assertIsNotNone(stored["reviewed_at"])
@@ -235,31 +241,43 @@ class AuditApiTests(unittest.TestCase):
             seen: list[tuple[int, bool]] = []
 
             class Gateway:
-                async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None:
+                async def ban_member(self, chat_id: int, user_id: int) -> None:
                     raise AssertionError
 
-                async def restore_member(self, chat_id: int, user_id: int) -> None:
+                async def delete_message(self, chat_id: int, message_id: int) -> None:
+                    raise AssertionError
+
+                async def unban_member(self, chat_id: int, user_id: int) -> None:
                     leases = repository.query_all(
                         "SELECT 1 AS found FROM member_action_leases WHERE chat_id=%s AND user_id=%s", (chat_id, user_id))
                     seen.append((len(leases), repository.is_user_blocked(user_id)))
+
+                async def restore_permissions(self, chat_id: int, user_id: int) -> None:
+                    pass
 
             client = TestClient(create_app(
                 self._settings(Path(repository.database_path)), repository, moderation_gateway=Gateway()))
             url = f"/v1/audit/events/{event_id}/restore?chat_id=-1"
             headers = {"X-Telegram-Init-Data": signed_init_data("123:token", 1)}
             with patch("misakabot.audit_api.MuteLedger.member_lock", side_effect=MemberBusyError):
-                self.assertEqual(client.post(url, headers=headers, json={}).status_code, 409)
+                self.assertEqual(client.post(url, headers=headers, json={"content_version": 1}).status_code, 409)
             self.assertEqual((seen, repository.is_user_blocked(8)), ([], True))
-            self.assertEqual(client.post(url, headers=headers, json={}).status_code, 200)
+            self.assertEqual(client.post(url, headers=headers, json={"content_version": 1}).status_code, 200)
             self.assertEqual((seen, repository.is_user_blocked(8)), ([(1, True)], False))
 
     def test_review_action_does_not_update_audit_when_telegram_fails(self) -> None:
         class FailingModerationGateway:
-            async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None:
+            async def ban_member(self, chat_id: int, user_id: int) -> None:
                 raise RuntimeError("telegram unavailable")
 
-            async def restore_member(self, chat_id: int, user_id: int) -> None:
+            async def delete_message(self, chat_id: int, message_id: int) -> None:
+                raise AssertionError
+
+            async def unban_member(self, chat_id: int, user_id: int) -> None:
                 raise RuntimeError("telegram unavailable")
+
+            async def restore_permissions(self, chat_id: int, user_id: int) -> None:
+                raise AssertionError
 
         with tempfile.TemporaryDirectory() as directory:
             repository = AuditRepository(Path(directory) / "audit.sqlite3")
@@ -278,7 +296,7 @@ class AuditApiTests(unittest.TestCase):
             response = client.post(
                 f"/v1/audit/events/{event_id}/confirm-ban?chat_id=-1",
                 headers=headers,
-                json={},
+                json={"content_version": 1},
             )
             stored = client.get(f"/v1/audit/events/{event_id}?chat_id=-1", headers=headers).json()
 

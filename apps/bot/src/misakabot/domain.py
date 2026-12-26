@@ -82,6 +82,8 @@ class MessageInput:
     display_name: str | None = None
     media_type: str | None = None
     sent_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Which text of the message this is, from ``register_message_revision``. 0: outdated on arrival.
+    revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,8 @@ class ModerationOutcome:
     signals: SuspicionSignals
     event_id: int | None = None
     content_version: int | None = None
+    # The message has been edited meanwhile: nothing was stored, and nothing may be done about it.
+    superseded: bool = False
 
 
 @dataclass(frozen=True)

@@ -23,7 +23,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import SendMessage
 from fastapi.testclient import TestClient
 
-from misakabot.audit_api import TelegramAuditModerationGateway, create_app
+from misakabot.audit_api import TelegramAuditModerationGateway, TelegramCallError, create_app
 from misakabot.chat_mute import SelfMuteAction
 from misakabot.config import Settings
 from misakabot.domain import (
@@ -47,6 +47,7 @@ from misakabot.webhook import build_webhook_app
 from misakabot.workers import verification_expiry_worker
 from tests.isolated_postgres import isolated_repository, requires_postgres
 from tests.test_pydantic_ai_chat import _make_client
+from tests.test_telegram_init_data import signed_init_data
 from tests.test_webhook import FakeBot, FakeDispatcher
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -3485,7 +3486,8 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                         at = self._seconds_ago(8)
                         await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(20), actor=OTHER_ID)
                         _ = await onboarding.verify_group_challenge(self._right_answer(onboarding), OTHER_ID)
-                        if back == "background":  # that join came first and was taken for a repetition
+                        if back == "background":  # that join came first and was taken for the first one
+                            _ = self.repo.execute_write("DELETE FROM member_joins", ())
                             await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
                         with patch.object(self.repo, "member_joined_after", side_effect=RuntimeError("database")):
                             with self.assertRaisesRegex(RuntimeError, "database"):
@@ -3730,13 +3732,14 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
         again = str((await onboarding.start(request)).callback_data).split("session=")[1]  # its delivery is repeated
         self.assertFalse(onboarding.has_current_initial_verification(first, OTHER_ID))
         self.assertTrue(onboarding.has_current_initial_verification(again, OTHER_ID))
-        second = str(await self._applied_at(onboarding, 5))
+        request = replace(request, requested_at=self._seconds_ago(5))  # once: the clock goes on
+        second = str((await onboarding.start(request)).callback_data).split("session=")[1]
         self.assertTrue(onboarding.has_current_initial_verification(second, OTHER_ID))
         # Once passed, the same report must not start it over either.
         gateway.approve_join_request.side_effect = asyncio.CancelledError
         with self.assertRaises(asyncio.CancelledError):
             _ = await onboarding.verify_token(second, OTHER_ID)
-        self.assertIsNone(await self._applied_at(onboarding, 5))
+        self.assertIsNone((await onboarding.start(request)).callback_data)
         self.assertTrue(self.repo.challenge_owed(-100, OTHER_ID))
         # Old, but nothing replaced it.
         onboarding, _, gateway = self._admissions()
@@ -4418,8 +4421,127 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                         onboarding = await self._restarted(onboarding)
                         self.assertEqual(self._cards(onboarding), 1)
 
+    async def _verified_long_ago(self, onboarding: OnboardingService, *, observing: bool = False) -> None:
+        await self._verified_member(onboarding, observing=observing)
+        since = self._seconds_ago(7200).isoformat()
+        _ = self.repo.execute_write("UPDATE member_onboarding SET verification_session_at=%s, joined_at=%s", (since, since))
+        # Nor was that join reported, so the next report may be about it and proves nothing by itself.
+        _ = self.repo.execute_write("DELETE FROM member_joins", ())
+
+    async def test_application_reported_after_the_join_it_led_to(self) -> None:
+        """Nobody reported the departure, and the join looked like a repeated one of a known member."""
+        for observing in (False, True):
+            for told in ("once", "twice", "same second", "very late", "during a lockdown", "cut off", "blocked"):
+                with self.subTest(observing=observing, told=told):
+                    onboarding, calls, gateway = self._admissions()
+                    await self._verified_long_ago(onboarding, observing=observing)
+                    calls.clear()
+                    gateway.is_group_member.return_value = True
+                    applied, joined = {"very late": (900, 895), "same second": (10, 10)}.get(told, (10, 5))
+                    at = self._seconds_ago(joined)
+                    applied += int((self._seconds_ago(joined) - at).total_seconds())
+                    request = JoinRequestInput(
+                        -100, OTHER_ID, OTHER_ID, username="m", requested_at=at - timedelta(seconds=applied - joined))
+                    if told == "during a lockdown":
+                        onboarding.set_join_guard_mode(-100, JoinGuardMode.PERMANENT_LOCKDOWN)
+                    await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                    self.assertEqual((calls, self._cards(onboarding)), ([], 0))
+                    if told == "blocked":
+                        self._block()
+                    if told == "cut off":
+                        gateway.send_manual_join_welcome.side_effect = asyncio.CancelledError
+                        with self.assertRaises(asyncio.CancelledError):
+                            _ = await onboarding.start(request)
+                        gateway.send_manual_join_welcome.side_effect = None
+                    else:
+                        for _ in range(1 + (told == "twice")):
+                            self.assertIsNone((await onboarding.start(request)).callback_data)
+                    onboarding = await self._restarted(onboarding)
+                    gateway.send_join_verification.assert_not_awaited()
+                    gateway.decline_join_request.assert_not_awaited()
+                    gateway.approve_join_request.assert_not_awaited()
+                    if told == "blocked":
+                        self.assertEqual((calls, self._cards(onboarding)), (["ban"], 0))
+                        continue
+                    self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1))
+                    self.assertEqual(self._event(), ("verification", "already_member"))
+                    self.assertTrue((
+                        await onboarding.verify_group_challenge(self._right_answer(onboarding), OTHER_ID)).accepted)
+                    _ = await onboarding.start(request)  # repeated once more: this one is settled
+                    onboarding = await self._restarted(onboarding)
+                    self.assertEqual(self._cards(onboarding), 1)
+
+    async def test_second_join_shows_that_the_departure_was_not_reported(self) -> None:
+        for before in ("passed", "observing", "unmuted by an administrator", "still held"):
+            for told in ("once", "twice", "application follows", "departure follows", "cut off", "blocked"):
+                with self.subTest(before=before, told=told):
+                    onboarding, calls, gateway = self._admissions()
+                    gateway.is_group_member.return_value = True
+                    if before in ("passed", "observing"):
+                        await self._verified_member(onboarding, observing=before == "observing")
+                    else:
+                        with patch("misakabot.onboarding.datetime", wraps=datetime) as clock:
+                            clock.now.return_value = self._seconds_ago(200)
+                            await self._handled(
+                                onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(200), actor=OTHER_ID)
+                        if before == "unmuted by an administrator":
+                            onboarding.note_restriction_changed(-100, OTHER_ID, self._seconds_ago(100))
+                        gateway.send_group_vps_challenge.reset_mock()
+                    calls.clear()
+                    at = self._seconds_ago(20)
+                    if told == "blocked":
+                        self._block()
+                    if told == "cut off" and before != "still held":
+                        gateway.send_manual_join_welcome.side_effect = asyncio.CancelledError
+                        with self.assertRaises(asyncio.CancelledError):
+                            await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                        gateway.send_manual_join_welcome.side_effect = None
+                    else:
+                        for _ in range(1 + (told == "twice")):
+                            await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                    if told == "application follows":
+                        _ = await onboarding.start(
+                            JoinRequestInput(-100, OTHER_ID, OTHER_ID, requested_at=at - timedelta(seconds=400)))
+                    elif told == "departure follows":
+                        self.repo.record_member_departure(-100, OTHER_ID, (at - timedelta(seconds=30)).isoformat())
+                        await self._left(onboarding, "left", at - timedelta(seconds=30))
+                    gateway.is_group_member.return_value = told != "blocked"
+                    onboarding = await self._restarted(onboarding)
+                    gateway.decline_join_request.assert_not_awaited()
+                    if told == "blocked":
+                        self.assertEqual((calls, self._cards(onboarding)), (["ban"], 0))
+                    elif before != "still held":
+                        self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1))
+                        self.assertTrue((
+                            await onboarding.verify_group_challenge(self._right_answer(onboarding), OTHER_ID)).accepted)
+                    elif told != "departure follows":  # nothing was let through: the same question goes on
+                        self.assertEqual((calls, self._cards(onboarding)), ([], 0))
+
+    async def test_late_application_that_something_else_has_settled(self) -> None:
+        for what in ("older than the verification", "left since", "applied again since", "no join since"):
+            with self.subTest(what=what):
+                onboarding, calls, gateway = self._admissions()
+                await self._verified_long_ago(onboarding)
+                calls.clear()
+                gateway.is_group_member.return_value = True
+                at = self._seconds_ago(10)
+                if what != "no join since":
+                    await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(8), actor=OTHER_ID)
+                if what == "older than the verification":
+                    at = self._seconds_ago(7300)
+                elif what == "left since":
+                    self.repo.record_member_departure(-100, OTHER_ID, self._seconds_ago(5).isoformat())
+                elif what == "applied again since":
+                    self._observe_application(5)
+                request = JoinRequestInput(-100, OTHER_ID, OTHER_ID, requested_at=at)
+                self.assertIsNone(self.repo.returned_after(request))
+                self.assertEqual(self.repo.join_request_superseded(request), what != "no join since")
+                if what != "no join since":
+                    _ = await onboarding.start(request)
+                    self.assertEqual((calls, self._cards(onboarding)), ([], 0))
+
     async def test_same_membership_is_not_asked_again(self) -> None:
-        for what in ("same join again", "admitted after a refusal", "later report without an application", "old application again",
+        for what in ("same join again", "admitted after a refusal", "the other message about it", "first report of it", "old application again",
                      "question still open", "left again", "newer application"):
             with self.subTest(what=what):
                 onboarding, calls, gateway = self._admissions()
@@ -4439,7 +4561,10 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                 calls.clear()
                 if what in {"same join again", "admitted after a refusal"}:
                     await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(200), actor=OTHER_ID)
-                elif what == "later report without an application":
+                elif what == "the other message about it":
+                    await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(198), actor=OTHER_ID)
+                elif what == "first report of it":
+                    _ = self.repo.execute_write("DELETE FROM member_joins", ())
                     await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(3), actor=OTHER_ID)
                 elif what == "old application again":
                     self.assertIsNone(await self._apply(onboarding, 210))
@@ -4574,15 +4699,18 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
         _ = self.repo.execute_write("DELETE FROM moderation_events", ())
         event = self.repo.record(
             incoming, normal, detect_suspicion(normal), None, Action.NEEDS_REVIEW, ReviewStatus.PENDING)
-        telegram: dict[str, Any] = {"banned": False, "calls": [], "wait": None, "reached": asyncio.Event()}
+        telegram: dict[str, Any] = {"banned": False, "calls": [], "wait": None, "reached": asyncio.Event(), "fails": {},
+                                    "at": {"deleteMessage", "restrictChatMember"}}
 
         async def call(method: str, payload: dict[str, Any]) -> None:
             telegram["calls"].append(method)
+            if method in telegram["fails"]:
+                raise TelegramCallError(method, 400, telegram["fails"][method])
             if method in {"banChatMember", "unbanChatMember"}:
                 telegram["banned"] = method == "banChatMember"
             elif method == "restrictChatMember" and payload["permissions"]["can_send_messages"]:
                 _ = self.muted_until.pop(OTHER_ID, None)
-            if telegram["wait"] is not None and method in {"deleteMessage", "restrictChatMember"}:
+            if telegram["wait"] is not None and method in telegram["at"]:
                 telegram["reached"].set()
                 await telegram["wait"].wait()
 
@@ -4593,12 +4721,13 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
             self.repo, moderation_gateway=gateway,
         )
 
-        async def post(action: str) -> int:
-            with patch("misakabot.audit_api.verify_init_data", return_value=SimpleNamespace(user_id=1)):
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                    return (await client.post(
-                        f"/v1/audit/events/{event}/{action}?chat_id=-100", headers={"X-Telegram-Init-Data": "x"}, json={},
-                    )).status_code
+        async def post(action: str, version: int | None = 1) -> int:
+            # Really signed: these requests overlap, and patches that do not end in order never go away.
+            headers = {"X-Telegram-Init-Data": signed_init_data("123:test", 1)}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                return (await client.post(
+                    f"/v1/audit/events/{event}/{action}?chat_id=-100", headers=headers, json={"content_version": version},
+                )).status_code
 
         return event, telegram, post
 
@@ -4697,9 +4826,51 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self._audited(event), (
                             ("permanent_ban", "confirmed") if telegram["banned"] else ("release", "false_positive")))
 
+    async def test_bot_action_that_lost_its_turn_stores_nothing(self) -> None:
+        for action in ("ban", "unban"):
+            with self.subTest(action=action):
+                _, _, gateway = self._admissions()
+                event, _, _ = self._audit()
+                _ = self.repo.execute_write("UPDATE moderation_events SET review_message_id=50", ())
+                if action == "unban":
+                    self._block()
+
+                async def slow(*_: object, **__: object) -> None:
+                    _ = self.repo.execute_write("UPDATE member_action_leases SET token='another'", ())
+
+                gateway.ban_member, gateway.unban_member = AsyncMock(side_effect=slow), AsyncMock(side_effect=slow)
+                gateway.delete_message, gateway.replace_moderation_review = AsyncMock(), AsyncMock()
+                answer = AsyncMock()
+                if action == "ban":
+                    router = build_moderation_router(
+                        cast(Any, SimpleNamespace(repository=self.repo, gateway=gateway)), frozenset({-100}),
+                        cast(Any, SimpleNamespace(is_authorized_admin=AsyncMock(return_value=True))),
+                    )
+                    await router.callback_query.handlers[0].callback(Mock(
+                        data=f"moderation_review:ban:{event}", from_user=SimpleNamespace(id=1), answer=answer,
+                        message=SimpleNamespace(chat=SimpleNamespace(id=-100), message_id=50),
+                    ))
+                else:
+                    await AdminActions(gateway, self.repo, frozenset()).perform_admin_unban(
+                        Mock(chat=SimpleNamespace(id=-100), answer=answer), OTHER_ID, OWNER_ID)
+                self.assertIn("另一项操作", answer.await_args.args[0])
+                self.assertEqual(self.repo.is_user_blocked(OTHER_ID), action == "unban")
+                self.assertEqual(self._audited(event), ("needs_review", "pending"))  # can be decided again
+                gateway.replace_moderation_review.assert_not_awaited()
+                _ = self.repo.execute_write("DELETE FROM member_action_leases", ())
+
+    async def test_unblocking_is_all_or_nothing(self) -> None:
+        self._block()
+        with patch.object(type(self.repo), "_clear_join_cooldown", side_effect=RuntimeError("database gone")):
+            with self.assertRaises(RuntimeError):
+                _ = self.repo.unblock_user(OTHER_ID, -100)
+        self.assertTrue(self.repo.is_user_blocked(OTHER_ID))
+        self.assertTrue(self.repo.unblock_user(OTHER_ID, -100))
+        self.assertFalse(self.repo.is_user_blocked(OTHER_ID))
+
     async def test_audit_action_without_its_turn_changes_nothing(self) -> None:
         for action in ("confirm-ban", "restore"):
-            for moment in ("busy", "turn lost meanwhile"):
+            for moment in ("busy", "turn lost meanwhile", *(["turn lost after the ban"] if action == "confirm-ban" else [])):
                 with self.subTest(action=action, moment=moment):
                     _ = self._admissions()
                     event, telegram, post = self._audit()
@@ -4712,6 +4883,10 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(telegram["calls"], [])
                     else:
                         telegram["wait"] = asyncio.Event()
+                        if moment == "turn lost meanwhile":
+                            telegram["at"] = {"banChatMember", "restrictChatMember"}
+                        else:
+                            blocked = True  # stored with the ban, which was still ours
                         slow = asyncio.create_task(post(action))
                         await asyncio.wait_for(telegram["reached"].wait(), 3)
                         _ = self.repo.execute_write("UPDATE member_action_leases SET token='another'", ())
@@ -4720,6 +4895,416 @@ class ChatMuteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.repo.is_user_blocked(OTHER_ID), blocked)
                     self.assertEqual(self._audited(event), ("needs_review", "pending"))
                     _ = self.repo.execute_write("DELETE FROM member_action_leases", ())
+
+    # --- sixteenth review ---------------------------------------------------------------------
+
+    async def _answered(self, onboarding: OnboardingService) -> None:
+        self.assertTrue((await onboarding.verify_group_challenge(self._right_answer(onboarding), OTHER_ID)).accepted)
+        onboarding.gateway.send_group_vps_challenge.reset_mock()
+
+    async def test_second_reported_join_after_any_kind_of_admission(self) -> None:
+        """A join that Telegram reported is known as one, even in the second of the application."""
+        for delay in (0, 1):
+            for told in ("once", "twice", "restarted in between", "departure reported", "stored by an older version"):
+                with self.subTest(delay=delay, told=told):
+                    onboarding, calls, gateway = self._admissions()
+                    at = self._seconds_ago(200)
+                    _ = await onboarding.start(JoinRequestInput(
+                        -100, OTHER_ID, OTHER_ID, username="m", requested_at=at - timedelta(seconds=delay)))
+                    gateway.is_group_member.return_value = True
+                    with patch("misakabot.onboarding.datetime", wraps=datetime) as clock:
+                        clock.now.return_value = at
+                        await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                        clock.now.return_value = self._seconds_ago(195)
+                        await self._answered(onboarding)
+                    if told == "stored by an older version":
+                        _ = self.repo.execute_write("UPDATE member_joins SET reported=NULL", ())
+                    if told == "departure reported":
+                        await self._handled(
+                            onboarding, self.MEMBER, self.LEFT, at=self._seconds_ago(45), actor=OTHER_ID)
+                    calls.clear()
+                    at = self._seconds_ago(20)
+                    for _ in range(2):
+                        await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                        if told == "once":
+                            break
+                        if told == "restarted in between":
+                            onboarding = await self._restarted(onboarding)
+                    onboarding = await self._restarted(onboarding)
+                    # What an older version stored in the same second could also stand for a lookup.
+                    asked = not (told == "stored by an older version" and delay == 0)
+                    self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1) if asked else ([], 0))
+
+    async def test_first_report_after_a_lookup_is_the_same_membership(self) -> None:
+        for reported_after in (0, 5, 60):  # seconds between the application and the join
+            with self.subTest(reported_after=reported_after):
+                onboarding, calls, gateway = self._admissions()
+                await self._verified_long_ago(onboarding)
+                gateway.is_group_member.return_value = True
+                applied_at = self._seconds_ago(200)
+                _ = await onboarding.start(
+                    JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=applied_at))
+                self.assertEqual(self._cards(onboarding), 1)
+                await self._answered(onboarding)
+                calls.clear()
+                for _ in range(2):  # the first report, and its repetition
+                    await self._handled(
+                        onboarding, self.LEFT, self.MEMBER, at=applied_at + timedelta(seconds=reported_after),
+                        actor=OTHER_ID)
+                onboarding = await self._restarted(onboarding)
+                self.assertEqual((calls, self._cards(onboarding)), ([], 0))
+                for _ in range(2):  # now a report of that join is known, so another one is another join
+                    await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(20), actor=OTHER_ID)
+                onboarding = await self._restarted(onboarding)
+                self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1))
+
+    async def test_refusal_closes_the_link_before_anybody_is_told(self) -> None:
+        for what in ("told", "notice fails", "cut off", "another application meanwhile"):
+            with self.subTest(what=what):
+                onboarding, _, gateway = self._admissions()
+                request = JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=self._seconds_ago(20))
+                link = await onboarding.start(request)
+                token = str(link.callback_data).split("session=")[1]
+                self.assertTrue(onboarding.has_current_initial_verification(token, OTHER_ID))
+                onboarding.set_join_guard_mode(-100, JoinGuardMode.PERMANENT_LOCKDOWN)
+                onboarding.admin_user_ids = frozenset({OWNER_ID})
+                seen: list[object] = []
+                newer: list[str | None] = []
+
+                async def notice(*_: object) -> None:
+                    seen.extend((self._event()[0], onboarding.has_current_initial_verification(token, OTHER_ID)))
+                    seen.append((await onboarding.verify_token(token, OTHER_ID)).accepted)
+                    if what == "notice fails":
+                        raise RuntimeError("Telegram")
+                    if what == "cut off":
+                        raise asyncio.CancelledError
+                    if what == "another application meanwhile":
+                        onboarding.set_join_guard_mode(-100, JoinGuardMode.NORMAL)
+                        self.repo.execute_write("DELETE FROM join_request_events WHERE decision='rejected'", ())
+                        newer.append(await self._apply(onboarding, 5))
+
+                gateway.send_private_join_guard_alert = AsyncMock(side_effect=notice)
+                if what == "cut off":
+                    with self.assertRaises(asyncio.CancelledError):
+                        _ = await onboarding.start(request)
+                else:
+                    self.assertIsNone((await onboarding.start(request)).callback_data)
+                self.assertEqual(seen, ["rejected", False, False])
+                gateway.send_private_join_guard_alert.assert_awaited_once()
+                gateway.approve_join_request.assert_not_awaited()
+                self.assertFalse(onboarding.has_current_initial_verification(token, OTHER_ID))
+                if what == "another application meanwhile":
+                    gateway.decline_join_request.assert_not_awaited()  # it would hit the newer one
+                    self.assertTrue(onboarding.has_current_initial_verification(str(newer[0]), OTHER_ID))
+                    continue
+                if what == "cut off":  # delivered again
+                    self.assertIsNone((await onboarding.start(request)).callback_data)
+                gateway.decline_join_request.assert_awaited_once()
+
+    async def test_refusal_that_comes_too_late_is_not_stored(self) -> None:
+        for since in ("passed", "left", "newer application"):
+            with self.subTest(since=since):
+                onboarding, _, gateway = self._admissions()
+                request = JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=self._seconds_ago(20))
+                token = str((await onboarding.start(request)).callback_data).split("session=")[1]
+                newer = None
+                if since == "passed":
+                    self.assertTrue((await onboarding.verify_token(token, OTHER_ID)).accepted)
+                elif since == "left":
+                    self.repo.record_member_departure(-100, OTHER_ID, self._seconds_ago(5).isoformat())
+                else:
+                    newer = await self._apply(onboarding, 5)
+                before = self.repo.verification(-100, OTHER_ID)
+                self.assertIsNone(
+                    self.repo.refuse_join_request(request, "lockdown", datetime.now(timezone.utc).isoformat()))
+                self.assertEqual(self.repo.verification(-100, OTHER_ID), before)
+                self.assertFalse(self.repo.has_recent_rejected_join_request(
+                    -100, OTHER_ID, self._seconds_ago(60).isoformat()))
+                if newer:
+                    self.assertTrue(onboarding.has_current_initial_verification(newer, OTHER_ID))
+
+    def _edit_audited(self, event: int, text: str = "new text that nobody has reviewed") -> None:
+        incoming = MessageInput(chat_id=-100, message_id=17, user_id=OTHER_ID, text=text)
+        normal = normalize_message(text)
+        self.assertEqual(event, self.repo.record(
+            incoming, normal, detect_suspicion(normal), None, Action.NEEDS_REVIEW, ReviewStatus.PENDING))
+
+    async def test_audit_decision_is_only_about_the_version_that_was_shown(self) -> None:
+        acted = {"confirm-ban": True, "restore": False}  # whether the member is blocked afterwards
+        for action in acted:
+            for what in ("unchanged", "same text again", "old page", "edited before", "edited while queued",
+                         "edited during the first request", "edited during the last request"):
+                with self.subTest(action=action, what=what):
+                    _ = self._admissions()
+                    event, telegram, post = self._audit()
+                    if action == "restore":
+                        self._block()
+                    blocked = self.repo.is_user_blocked(OTHER_ID)
+                    if what in ("unchanged", "same text again"):
+                        if what == "same text again":
+                            self._edit_audited(event, "old event")
+                        self.assertEqual(await post(action), 200)
+                        self.assertEqual(self.repo.is_user_blocked(OTHER_ID), acted[action])
+                        self.assertNotEqual(self._audited(event), ("needs_review", "pending"))
+                        continue
+                    if what in ("old page", "edited before"):
+                        if what == "edited before":
+                            self._edit_audited(event)
+                        code = await post(action, None if what == "old page" else 1)
+                    elif what == "edited while queued":
+                        async with self._ledger().member_lock(-100, OTHER_ID):
+                            queued = asyncio.create_task(post(action))
+                            await asyncio.sleep(0.05)
+                            self._edit_audited(event)
+                        code = await queued
+                    else:
+                        first = {"confirm-ban": "banChatMember", "restore": "unbanChatMember"}[action]
+                        telegram["wait"] = asyncio.Event()
+                        if what == "edited during the first request":
+                            telegram["at"] = {first}
+                        running = asyncio.create_task(post(action))
+                        await asyncio.wait_for(telegram["reached"].wait(), 3)
+                        self._edit_audited(event)
+                        telegram["wait"].set()
+                        code = await running
+                        blocked = acted[action]  # that happened, and stays on record
+                        if action == "confirm-ban" and what == "edited during the first request":
+                            self.assertEqual(telegram["calls"], ["banChatMember"])  # nobody has seen the new text
+                    self.assertEqual(code, 409)
+                    if what in ("old page", "edited before", "edited while queued"):
+                        self.assertEqual(telegram["calls"], [])
+                    self.assertEqual(self.repo.is_user_blocked(OTHER_ID), blocked)
+                    self.assertEqual(self._audited(event), ("needs_review", "pending"))
+                    # The new content can be decided about by itself.
+                    telegram["wait"] = None
+                    self.assertEqual(await post(action, 1 if what == "old page" else 2), 200)
+                    self.assertLessEqual(telegram["calls"].count("banChatMember"), 1)
+
+    async def test_ban_is_stored_whatever_becomes_of_the_message(self) -> None:
+        for reason in ("Bad Request: message to delete not found", "Bad Request: message can't be deleted"):
+            for then in ("again", "restored", "unbanned", "unblocked elsewhere"):
+                with self.subTest(reason=reason, then=then):
+                    onboarding, _, _ = self._admissions()
+                    event, telegram, post = self._audit()
+                    telegram["fails"] = {"deleteMessage": reason}
+                    absent = "not found" in reason
+                    self.assertEqual(await post("confirm-ban"), 200 if absent else 502)
+                    self.assertTrue(self.repo.is_user_blocked(OTHER_ID))
+                    self.assertEqual(
+                        self._audited(event), ("permanent_ban", "confirmed") if absent else ("needs_review", "pending"))
+                    if absent:
+                        continue
+                    self.assertEqual(await post("confirm-ban"), 502)
+                    self.assertEqual(telegram["calls"].count("banChatMember"), 1)  # only the message is left to do
+                    if then == "restored":
+                        self.assertEqual(await post("restore"), 200)
+                        self.assertFalse(self.repo.is_user_blocked(OTHER_ID))
+                    elif then == "unbanned":
+                        gateway = onboarding.gateway
+                        gateway.unban_member = AsyncMock()
+                        await AdminActions(gateway, self.repo, frozenset()).perform_admin_unban(
+                            Mock(chat=SimpleNamespace(id=-100), answer=AsyncMock()), OTHER_ID, OWNER_ID)
+                    elif then == "unblocked elsewhere":
+                        _ = self.repo.unblock_user(OTHER_ID)
+                    telegram["fails"] = {}
+                    self.assertEqual(await post("confirm-ban"), 200)
+                    self.assertTrue(self.repo.is_user_blocked(OTHER_ID))
+                    self.assertEqual(telegram["calls"].count("banChatMember"), 1 if then == "again" else 2)
+                    self.assertEqual(self._audited(event), ("permanent_ban", "confirmed"))
+
+    async def test_failed_ban_is_never_stored(self) -> None:
+        _ = self._admissions()
+        event, telegram, post = self._audit()
+        telegram["fails"] = {"banChatMember": "Bad Request: not enough rights"}
+        self.assertEqual(await post("confirm-ban"), 502)
+        self.assertEqual(telegram["calls"], ["banChatMember"])
+        self.assertFalse(self.repo.is_user_blocked(OTHER_ID))
+        self.assertEqual(self._audited(event), ("needs_review", "pending"))
+
+    async def test_telegram_errors_are_recognised_without_showing_the_token(self) -> None:
+        answers = iter([
+            httpx.Response(400, json={"ok": False, "description": "Bad Request: message to delete not found"}),
+            httpx.Response(403, json={"ok": False, "description": "Forbidden"}), httpx.Response(502, text="<html>"),
+        ])
+        client = httpx.AsyncClient
+        gateway = TelegramAuditModerationGateway("123:secret")
+        with patch("misakabot.audit_api.httpx.AsyncClient", side_effect=lambda **options: client(
+            transport=httpx.MockTransport(lambda _: next(answers)), **options
+        )):
+            await gateway.delete_message(-100, 17)
+            for _ in range(2):
+                with self.assertRaises(TelegramCallError) as refused:
+                    await gateway.delete_message(-100, 17)
+                self.assertNotIn("secret", str(refused.exception))
+
+    async def test_unblocked_member_who_was_removed_and_came_back_is_muted_again(self) -> None:
+        """The removal landed but its result was lost. Afterwards the old question has no restriction."""
+        for first in ("join", "background"):
+            with self.subTest(first=first):
+                onboarding, calls, gateway = self._admissions()
+                gateway.is_group_member.return_value = True
+                await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(100), actor=OTHER_ID)
+                self._block()
+                real = gateway.ban_member
+
+                async def landed(*arguments: object, **options: object) -> None:
+                    await real(*arguments, **options)
+                    raise asyncio.CancelledError
+
+                gateway.ban_member = landed
+                with self.assertRaises(asyncio.CancelledError):
+                    _ = await onboarding.verify_group_challenge(self._right_answer(onboarding), OTHER_ID)
+                gateway.ban_member = real
+                self.assertEqual(calls, ["hold", "ban"])
+                self.muted_until.clear()
+                _ = self.repo.execute_write("DELETE FROM member_action_leases", ())
+                _ = self.repo.execute_write("UPDATE member_pending_writes SET until=%s", (self._seconds_ago(1).isoformat(),))
+                await self._left(onboarding, "removed", self._seconds_ago(50))
+                _ = self.repo.unblock_user(OTHER_ID, -100)
+                calls.clear()
+                gateway.send_group_vps_challenge.reset_mock()
+                if first == "background":
+                    _ = self.repo.execute_write(
+                        "UPDATE member_onboarding SET updated_at=%s", (self._seconds_ago(300).isoformat(),))
+                    _ = await onboarding.resume_unfinished_group_decisions(frozenset({-100}))
+                await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(20), actor=OTHER_ID)
+                self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1))
+
+    async def test_first_message_counts_in_every_membership(self) -> None:
+        for how in ("left", "removed", "not reported"):
+            with self.subTest(how=how):
+                onboarding, _, gateway = self._admissions()
+                _ = self.repo.execute_write("DELETE FROM member_first_observations", ())
+                await self._verified_member(onboarding)
+                first = self._seconds_ago(170)
+                self.assertTrue(onboarding.mark_first_observed_message(-100, OTHER_ID, first))
+                self.assertFalse(onboarding.mark_first_observed_message(-100, OTHER_ID, self._seconds_ago(165)))
+                if how != "not reported":
+                    await self._left(onboarding, how, self._seconds_ago(50))
+                gateway.is_group_member.return_value = True
+                at = self._seconds_ago(20)
+                await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                await self._answered(onboarding)
+                self.assertIs(self.repo.onboarding_state(-100, OTHER_ID), OnboardingState.PENDING_FIRST_MESSAGE)
+                spoken = datetime.now(timezone.utc)
+                self.assertFalse(onboarding.mark_first_observed_message(-100, OTHER_ID, spoken))  # not the first ever
+                self.assertIs(self.repo.onboarding_state(-100, OTHER_ID), OnboardingState.OBSERVING)
+                await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)  # reported again
+                if how != "not reported":
+                    await self._left(onboarding, how, self._seconds_ago(50))
+                record = self.repo.verification(-100, OTHER_ID)
+                assert record is not None
+                self.assertEqual((record.state, record.first_message_at), (OnboardingState.OBSERVING, spoken))
+                row = self.repo.query_one("SELECT first_message_at AS at FROM member_first_observations", ())
+                assert row is not None
+                self.assertEqual(datetime.fromisoformat(str(row["at"])), first)
+
+    # --- seventeenth review: records of older versions ------------------------------------------
+
+    async def test_refusal_ends_the_link_of_a_record_without_the_time_of_its_application(self) -> None:
+        """Released before 16638f8: only ``updated_at`` tells when such an application was made."""
+        for legacy in (True, False):
+            for what in ("repeated", "link renewed since", "cut off by the old version", "newer refused", "older refused"):
+                with self.subTest(legacy=legacy, what=what):
+                    onboarding, _, gateway = self._admissions()
+                    token = str(await self._apply(onboarding, 20))
+                    at = datetime.fromisoformat(str(
+                        self.repo.query_all("SELECT requested_at FROM join_request_events", ())[0]["requested_at"]))
+                    request = JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=at)
+                    if legacy:
+                        _ = self.repo.execute_write("UPDATE member_onboarding SET verification_requested_at=NULL", ())
+                    if what == "link renewed since":  # an approval that Telegram had refused
+                        _ = self.repo.execute_write(
+                            "UPDATE member_onboarding SET updated_at=%s", (self._seconds_ago(8).isoformat(),))
+                    self.repo.initialize()
+                    self.assertTrue(onboarding.has_current_initial_verification(token, OTHER_ID))
+                    onboarding.set_join_guard_mode(-100, JoinGuardMode.PERMANENT_LOCKDOWN)
+                    onboarding.admin_user_ids = frozenset({OWNER_ID})
+                    seen: list[bool] = []
+
+                    async def notice(
+                        *_: object, onboarding: OnboardingService = onboarding, token: str = token,
+                        seen: list[bool] = seen,
+                    ) -> None:
+                        seen.append(onboarding.has_current_initial_verification(token, OTHER_ID))
+                        seen.append((await onboarding.verify_token(token, OTHER_ID)).accepted)
+
+                    gateway.send_private_join_guard_alert = AsyncMock(side_effect=notice)
+                    if what == "cut off by the old version":  # which closed the link only after the notice
+                        _ = self.repo.execute_write("UPDATE join_request_events SET decision='rejected'", ())
+                    elif what == "newer refused":
+                        self.assertIsNone(await self._apply(onboarding, 5))
+                    elif what == "older refused":
+                        request = replace(request, requested_at=at - timedelta(seconds=30))
+                        self.assertIsNone((await onboarding.start(request)).callback_data)
+                        self.assertFalse(self.repo.close_refused_application(request, datetime.now(timezone.utc).isoformat()))
+                        gateway.decline_join_request.assert_not_awaited()  # it would hit the newer one
+                        self.assertTrue(onboarding.has_current_initial_verification(token, OTHER_ID))
+                        self.assertTrue((await onboarding.verify_token(token, OTHER_ID)).accepted)
+                        continue
+                    else:
+                        self.assertIsNone((await onboarding.start(request)).callback_data)
+                    if what != "cut off by the old version":
+                        self.assertEqual(seen, [False, False])
+                        gateway.decline_join_request.assert_awaited_once()
+                    self.assertFalse(onboarding.has_current_initial_verification(token, OTHER_ID))
+                    self.assertFalse((await onboarding.verify_token(token, OTHER_ID)).accepted)
+                    gateway.approve_join_request.assert_not_awaited()
+
+    async def test_reported_joins_are_recovered_only_where_that_is_certain(self) -> None:
+        """An older version did not store whether Telegram had reported a join."""
+        for what, certain in (
+            ("reported", True), ("looked up", False), ("looked up, cut off before the question", False),
+            ("reported to a returning member", False), ("left in that second", False),
+        ):
+            with self.subTest(what=what):
+                onboarding, calls, gateway = self._admissions()
+                gateway.is_group_member.return_value = True
+                at = self._seconds_ago(200)
+                request = JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=at)
+                with patch("misakabot.onboarding.datetime", wraps=datetime) as clock:
+                    clock.now.return_value = at
+                    if what in ("reported", "left in that second"):
+                        _ = await onboarding.start(request)
+                    else:
+                        await self._verified_long_ago(onboarding)
+                        _ = self.repo.execute_write(
+                            "UPDATE member_onboarding SET created_at=%s", (self._seconds_ago(7200).isoformat(),))
+                        gateway.is_group_member.return_value = not what.startswith("reported")
+                        _ = await onboarding.start(request)
+                        gateway.is_group_member.return_value = True
+                    if not what.startswith("looked up"):
+                        await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+                    clock.now.return_value = self._seconds_ago(195)
+                    await self._answered(onboarding)
+                if what == "looked up, cut off before the question":  # so it went on as the join before
+                    _ = self.repo.execute_write("UPDATE member_onboarding SET verification_flow='direct_join'", ())
+                if what == "left in that second":
+                    self.repo.record_member_departure(-100, OTHER_ID, at.isoformat())
+                for _ in range(2):  # the upgrade happens once; what is unknown stays so
+                    _ = self.repo.execute_write("ALTER TABLE member_joins DROP COLUMN reported", ())
+                    self.repo.initialize()
+                    row = self.repo.query_one("SELECT joined_at, reported FROM member_joins", ())
+                    assert row is not None
+                    self.assertEqual(row["reported"], 1 if certain else None)
+                    self.assertEqual(datetime.fromisoformat(str(row["joined_at"])), at)
+                self.repo.initialize()
+                if what == "left in that second":
+                    continue
+                calls.clear()
+                for _ in range(2):
+                    await self._handled(onboarding, self.LEFT, self.MEMBER, at=self._seconds_ago(20), actor=OTHER_ID)
+                onboarding = await self._restarted(onboarding)
+                self.assertEqual((calls, self._cards(onboarding)), (["hold"], 1) if certain else ([], 0))
+
+    async def test_recovery_of_reported_joins_is_not_repeated_later(self) -> None:
+        onboarding, _, _ = self._admissions()
+        at = self._seconds_ago(200)
+        _ = await onboarding.start(JoinRequestInput(-100, OTHER_ID, OTHER_ID, username="m", requested_at=at))
+        await self._handled(onboarding, self.LEFT, self.MEMBER, at=at, actor=OTHER_ID)
+        _ = self.repo.execute_write("UPDATE member_joins SET reported=NULL", ())
+        self.repo.initialize()
+        self.assertEqual(self.repo.query_all("SELECT reported FROM member_joins", ())[0]["reported"], None)
 
 
 @requires_postgres

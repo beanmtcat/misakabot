@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import Message
 
 from ..mute_ledger import MemberBusyError, MuteLedger
@@ -34,10 +35,18 @@ class AdminActions:
         gateway = self.gateway
         try:
             # In turn with the Bot's own removals: one that still waits then sees that the block is gone.
-            async with MuteLedger(self.repository).member_lock(
+            ledger = MuteLedger(self.repository)
+            async with ledger.member_lock(
                 message.chat.id, target_user_id, wait_seconds=30.0, settled=False
-            ):
-                await gateway.unban_member(message.chat.id, target_user_id)
+            ) as lock:
+                doubted = self.repository.doubt_bans(message.chat.id, target_user_id)
+                try:
+                    await gateway.unban_member(message.chat.id, target_user_id)
+                except (TelegramBadRequest, TelegramForbiddenError):  # refused, so nothing has changed
+                    ledger.confirm(lock)
+                    self.repository.trust_bans(message.chat.id, doubted)
+                    raise
+                ledger.confirm(lock)  # after a very slow request the result may be somebody else's by now
                 local_indicator_removed = self.repository.unblock_user(target_user_id, message.chat.id)
         except MemberBusyError:
             _ = await message.answer("正在处理该用户的另一项操作，尚未解除封禁，请稍后再试。")

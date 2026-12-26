@@ -116,7 +116,13 @@ async def verification_expiry_worker(
                 ).isoformat()
                 return onboarding.repository.prune_expired_group_messages(cutoff, batch_limit=500)
 
+            async def prune_revisions() -> int:
+                # Long after the last attempt to handle an update about the message.
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+                return onboarding.repository.prune_message_revisions(cutoff)
+
             _ = await _run_background_operation("group_message_pruning", prune_group_chat)
+            _ = await _run_background_operation("message_revision_pruning", prune_revisions)
             if (
                 memory_extractor is not None
                 and allowed_group_ids

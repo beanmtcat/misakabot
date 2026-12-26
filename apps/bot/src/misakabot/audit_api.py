@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Annotated, LiteralString, Protocol
+from typing import Annotated, LiteralString, Protocol, TypedDict
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -14,7 +14,8 @@ from pydantic import BaseModel
 from .config import Settings
 from .json_data import json_object
 from .mute_ledger import MemberBusyError, MuteLedger
-from .repository import AuditRepository, database_integer
+from .database import database_integer
+from .repository import AuditRepository, OutstandingBan, edited_content_notice
 from .telegram_init_data import InitDataError, TelegramIdentity, verify_init_data
 
 logger = logging.getLogger(__name__)
@@ -23,15 +24,44 @@ logger.addHandler(logging.NullHandler())
 
 class ReviewAction(BaseModel):
     note: str = ""
+    # Of the message as the administrator saw it. Older pages do not send it and have to be reloaded.
+    content_version: int | None = None
+    # Of the event as it was shown. Checked if sent, so that a page from before another decision
+    # does not overturn it unseen.
+    review_status: str | None = None
+    # Likewise: changes with every ban, unban and decision, also one that was only partly carried out.
+    decision_version: int | None = None
 
 
 GroupAdminChecker = Callable[[int, int], Awaitable[bool]]
 
 
 class AuditModerationGateway(Protocol):
-    async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None: ...
+    async def ban_member(self, chat_id: int, user_id: int) -> None: ...
 
-    async def restore_member(self, chat_id: int, user_id: int) -> None: ...
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        """Returns as well if the message is already gone."""
+        ...
+
+    async def unban_member(self, chat_id: int, user_id: int) -> None: ...
+
+    async def restore_permissions(self, chat_id: int, user_id: int) -> None: ...
+
+
+class TelegramCallError(RuntimeError):
+    """Telegram refused a request. Says why, without the address, which has the Bot's token in it."""
+
+    def __init__(self, method: str, status_code: int, description: str) -> None:
+        super().__init__(f"Telegram {method} rejected ({status_code}): {description}")
+        self.status_code: int = status_code
+        self.description: str = description
+
+
+def _was_refused(error: Exception) -> bool:
+    """Whether the request certainly had no effect. After a timeout or a server error nobody knows."""
+    if isinstance(error, TelegramCallError):
+        return 400 <= error.status_code < 500
+    return not isinstance(error, (httpx.HTTPError, OSError))
 
 
 class TelegramAuditModerationGateway:
@@ -45,18 +75,28 @@ class TelegramAuditModerationGateway:
             response = await client.post(
                 f"https://api.telegram.org/bot{self.bot_token}/{method}", json=payload
             )
-            _ = response.raise_for_status()
-        result = json_object(response.content)
-        if result.get("ok") is not True:
-            raise RuntimeError(f"Telegram {method} rejected: {result.get('description', 'unknown error')}")
+        try:
+            result = json_object(response.content)
+        except (ValueError, TypeError):  # not from the Bot API itself, such as a proxy's error page
+            result = {}
+        if not response.is_success or result.get("ok") is not True:
+            raise TelegramCallError(method, response.status_code, str(result.get("description", "unknown error")))
 
-    async def confirm_ban(self, chat_id: int, user_id: int, message_id: int) -> None:
-        # Ban first: a failed delete leaves the user contained and the event pending for retry.
+    async def ban_member(self, chat_id: int, user_id: int) -> None:
         await self._call("banChatMember", {"chat_id": chat_id, "user_id": user_id})
-        await self._call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
-    async def restore_member(self, chat_id: int, user_id: int) -> None:
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        try:
+            await self._call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        except TelegramCallError as error:
+            if "message to delete not found" not in error.description.casefold():
+                raise
+            logger.info("audit_api.message_already_absent chat_id=%s message_id=%s", chat_id, message_id)
+
+    async def unban_member(self, chat_id: int, user_id: int) -> None:
         await self._call("unbanChatMember", {"chat_id": chat_id, "user_id": user_id, "only_if_banned": True})
+
+    async def restore_permissions(self, chat_id: int, user_id: int) -> None:
         await self._call(
             "restrictChatMember",
             {
@@ -157,8 +197,9 @@ def create_app(
             clauses.append("(action = %s OR action = %s)")
             parameters.extend(["needs_review", "quarantine"])
         elif action_filter == "restored":
-            clauses.append("(action = %s OR review_status = %s)")
-            parameters.extend(["release", "false_positive"])
+            # Not a message that was only allowed: that says nothing about the member.
+            clauses.append("(action = %s OR (review_status = %s AND action <> %s))")
+            parameters.extend(["release", "false_positive", "allow"])
         elif action_filter == "allowed":
             clauses.append("action = %s")
             parameters.append("allow")
@@ -171,7 +212,12 @@ def create_app(
         sql = f"""
             SELECT id, chat_id, message_id, user_id, username, raw_text, normalized_text,
                    urls_json, signals_json, verdict_json, action, review_status,
-                   reviewed_by_user_id, reviewed_at, created_at, updated_at
+                   reviewed_by_user_id, reviewed_at, created_at, updated_at,
+                   content_version, ban_carried_out, decision_version,
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM blocked_indicators WHERE indicator_type='telegram_user_id'
+                         AND indicator_value=CAST(moderation_events.user_id AS TEXT)
+                   ) THEN 1 ELSE 0 END AS member_blocked
             FROM moderation_events {where}
             ORDER BY id DESC LIMIT %s
         """
@@ -218,47 +264,101 @@ def create_app(
 
     async def confirm_ban(
         event_id: int,
-        _body: ReviewAction,
+        body: ReviewAction,
         chat_id: Annotated[int, Query()],
         admin: Annotated[TelegramIdentity, Depends(require_scoped_admin)],
     ) -> dict[str, object]:
         event = _get_event_target(repository, event_id, chat_id)
+        version = _displayed_version(event, body)
         async with member_turn(chat_id, event["user_id"]) as still_ours:
+            event = _get_event_target(repository, event_id, chat_id)
+            _ = _displayed_version(event, body)  # it may have been edited while this waited for its turn
+            # Carried out for this event before, and nobody has tried to lift it: only the rest is left to do.
+            if repository.outstanding_ban(event_id, chat_id) is not OutstandingBan.STANDS:
+                announced = repository.begin_ban(event_id, chat_id)
+                try:
+                    await gateway.ban_member(chat_id, event["user_id"])
+                except Exception as error:
+                    logger.exception("audit_api.confirm_ban_telegram_failed event_id=%s", event_id)
+                    if not _was_refused(error):
+                        raise HTTPException(
+                            status_code=502, detail="未能确认 Telegram 是否已封禁，审计记录未更新，请重新确认封禁或恢复"
+                        ) from error
+                    still_ours()
+                    if announced:
+                        repository.cancel_ban(event_id, chat_id)
+                    raise HTTPException(status_code=502, detail="Telegram 封禁失败，审计记录未更新") from error
+                still_ours()
+                # At once: the member is banned, whatever becomes of the message and its review.
+                repository.block_user(
+                    event["user_id"], "管理员在审计页确认封禁", datetime.now(timezone.utc).isoformat(),
+                    banned_for=(event_id, chat_id),
+                )
+            if repository.moderation_event_version(event_id, chat_id) != version:
+                raise _edited_meanwhile(
+                    repository, event_id, chat_id, "已封禁该用户。", banned=True
+                )  # and nobody has seen what would be deleted now
             try:
-                await gateway.confirm_ban(chat_id, event["user_id"], event["message_id"])
+                await gateway.delete_message(chat_id, event["message_id"])
             except Exception as error:
-                logger.exception("audit_api.confirm_ban_telegram_failed event_id=%s", event_id)
-                raise HTTPException(status_code=502, detail="Telegram 封禁或删消息失败，审计记录未更新") from error
+                logger.exception("audit_api.confirm_ban_delete_failed event_id=%s", event_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="已封禁该用户，但原消息删除失败，本条仍为待复核。再次确认只会重试删除，也可先在群内手动删除",
+                ) from error
             still_ours()
-            repository.block_user(
-                event["user_id"], "管理员在审计页确认封禁", datetime.now(timezone.utc).isoformat()
+            confirmed = _update_review(
+                repository, event_id, chat_id, version, "confirmed", "permanent_ban", admin, done="已封禁该用户。"
             )
-            return _update_review(repository, event_id, chat_id, "confirmed", "permanent_ban", admin)
+            # As on the card: only the version that was decided about leaves the group context.
+            _ = repository.invalidate_group_message(
+                chat_id, event["message_id"], "invalidated", datetime.now(timezone.utc).isoformat()
+            )
+            return confirmed
 
     _ = app.post("/v1/audit/events/{event_id}/confirm-ban")(confirm_ban)
 
     async def restore(
         event_id: int,
-        _body: ReviewAction,
+        body: ReviewAction,
         chat_id: Annotated[int, Query()],
         admin: Annotated[TelegramIdentity, Depends(require_scoped_admin)],
     ) -> dict[str, object]:
         event = _get_event_target(repository, event_id, chat_id)
+        version = _displayed_version(event, body)
         async with member_turn(chat_id, event["user_id"]) as still_ours:
+            _ = _displayed_version(_get_event_target(repository, event_id, chat_id), body)
             if repository.verification_in_progress(chat_id, event["user_id"]):
                 # Telegram has one restriction per member, and now it is the one of the verification.
                 raise HTTPException(
                     status_code=409,
                     detail="该成员正在进行入群验证，暂不能恢复权限。请先在群内的验证消息中处理；如只需解除封禁，请用 /unban。",
                 )
+            doubted = repository.doubt_bans(chat_id, event["user_id"])
             try:
-                await gateway.restore_member(chat_id, event["user_id"])
+                await gateway.unban_member(chat_id, event["user_id"])
             except Exception as error:
-                logger.exception("audit_api.restore_telegram_failed event_id=%s", event_id)
-                raise HTTPException(status_code=502, detail="Telegram 恢复权限失败，审计记录未更新") from error
+                logger.exception("audit_api.restore_unban_failed event_id=%s", event_id)
+                if not _was_refused(error):
+                    raise HTTPException(
+                        status_code=502, detail="未能确认 Telegram 是否已解除封禁，审计记录未更新，请重新恢复或确认封禁"
+                    ) from error
+                still_ours()
+                repository.trust_bans(chat_id, doubted)
+                raise HTTPException(status_code=502, detail="Telegram 解除封禁失败，审计记录未更新") from error
+            try:
+                await gateway.restore_permissions(chat_id, event["user_id"])
+            except Exception as error:
+                logger.exception("audit_api.restore_permissions_failed event_id=%s", event_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="已解除 Telegram 封禁，但恢复发言权限失败，该用户仍在封禁名单中。请重新恢复或确认封禁",
+                ) from error
             still_ours()
             _ = repository.unblock_user(event["user_id"], chat_id)
-            return _update_review(repository, event_id, chat_id, "false_positive", "release", admin)
+            return _update_review(
+                repository, event_id, chat_id, version, "false_positive", "release", admin, done="已恢复该用户的权限。"
+            )
 
     _ = app.post("/v1/audit/events/{event_id}/restore")(restore)
 
@@ -301,9 +401,20 @@ def _serialize_event(row: Mapping[str, object]) -> dict[str, object]:
     return event
 
 
-def _get_event_target(repository: AuditRepository, event_id: int, chat_id: int) -> dict[str, int]:
+class _EventTarget(TypedDict):
+    user_id: int
+    message_id: int
+    content_version: int
+    review_status: str
+    decision_version: int
+
+
+def _get_event_target(repository: AuditRepository, event_id: int, chat_id: int) -> _EventTarget:
     row = repository.query_one(
-        "SELECT user_id, message_id FROM moderation_events WHERE id=%s AND chat_id=%s",
+        """
+        SELECT user_id, message_id, content_version, review_status, decision_version
+        FROM moderation_events WHERE id=%s AND chat_id=%s
+        """,
         (event_id, chat_id),
     )
     if row is None:
@@ -311,25 +422,51 @@ def _get_event_target(repository: AuditRepository, event_id: int, chat_id: int) 
     return {
         "user_id": database_integer(row["user_id"]),
         "message_id": database_integer(row["message_id"]),
+        "content_version": database_integer(row["content_version"]),
+        "review_status": str(row["review_status"]),
+        "decision_version": database_integer(row["decision_version"]),
     }
+
+
+def _displayed_version(event: _EventTarget, body: ReviewAction) -> int:
+    """The version that was decided about; refused unless it is still the present one."""
+    if body.content_version is None:
+        raise HTTPException(status_code=409, detail="审计页面版本过旧，未执行任何操作。请重新打开页面后再处理")
+    if body.content_version != event["content_version"]:
+        raise HTTPException(status_code=409, detail="该消息已被编辑，未执行任何操作。请按最新内容重新处理")
+    if body.review_status is not None and body.review_status != event["review_status"]:
+        raise HTTPException(status_code=409, detail="该消息的审核状态已改变，未执行任何操作。请按最新状态重新处理")
+    if body.decision_version is not None and body.decision_version != event["decision_version"]:
+        raise HTTPException(status_code=409, detail="该成员或消息已有新的处理，未执行任何操作。请按最新状态重新处理")
+    return body.content_version
+
+
+def _edited_meanwhile(repository: AuditRepository, event_id: int, chat_id: int, done: str, *, banned: bool) -> HTTPException:
+    notice = edited_content_notice(repository.edited_content(event_id, chat_id), banned=banned)
+    return HTTPException(status_code=409, detail=f"{done}该消息在处理期间被编辑，{notice}")
 
 
 def _update_review(
     repository: AuditRepository,
     event_id: int,
     chat_id: int,
+    version: int,
     review_status: str,
     action: str,
     admin: TelegramIdentity,
+    *,
+    done: str,
 ) -> dict[str, object]:
     reviewed_at = datetime.now(timezone.utc).isoformat()
     updated = repository.execute_write(
         """UPDATE moderation_events SET review_status=%s, action=%s,
-        reviewed_by_user_id=%s, reviewed_at=%s, updated_at=%s WHERE id=%s AND chat_id=%s""",
-        (review_status, action, admin.user_id, reviewed_at, reviewed_at, event_id, chat_id),
+        reviewed_by_user_id=%s, reviewed_at=%s, updated_at=%s, review_claim=NULL, decision_version=decision_version+1
+        WHERE id=%s AND chat_id=%s AND content_version=%s""",
+        (review_status, action, admin.user_id, reviewed_at, reviewed_at, event_id, chat_id, version),
     )
     if updated != 1:
-        raise HTTPException(status_code=404, detail="Audit event not found")
+        logger.warning("audit_api.review_version_superseded event_id=%s version=%s action=%s", event_id, version, action)
+        raise _edited_meanwhile(repository, event_id, chat_id, done, banned=action == "permanent_ban")
     logger.info(
         "audit_api.review_updated event_id=%s action=%s review_status=%s operator=%s",
         event_id, action, review_status, admin.user_id,

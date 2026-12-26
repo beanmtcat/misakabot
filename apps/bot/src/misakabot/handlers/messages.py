@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.types import Message, Update
 
 from ..domain import Action, MessageInput, ModerationOutcome
 from ..group_reply import GroupReplyService
@@ -25,10 +26,22 @@ def _is_capturable_group_text(message: Message) -> bool:
     return True
 
 
+def _as_utc(moment: datetime) -> datetime:
+    return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _edit_time(message: Message) -> datetime | None:
+    edited: object = message.edit_date
+    if isinstance(edited, datetime):
+        return _as_utc(edited)
+    return datetime.fromtimestamp(edited, tz=timezone.utc) if isinstance(edited, int) else None
+
+
 def _capture_group_message(
     service: ModerationService,
     message: Message,
     *,
+    revision: int | None,
     is_edit: bool = False,
 ) -> None:
     """Best-effort 24h chat & member identity capture; never blocks moderation or replies."""
@@ -38,18 +51,11 @@ def _capture_group_message(
         return
     text = (message.text or message.caption or "").strip()
     now_iso = datetime.now(timezone.utc).isoformat()
-    sent_dt = message.date.astimezone(timezone.utc) if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
+    sent_dt = _as_utc(message.date)
     edited_iso: str | None = None
     if is_edit:
-        edit_dt = message.edit_date
-        if isinstance(edit_dt, datetime):
-            edited_iso = (
-                edit_dt.astimezone(timezone.utc) if edit_dt.tzinfo else edit_dt.replace(tzinfo=timezone.utc)
-            ).isoformat()
-        elif isinstance(edit_dt, int):
-            edited_iso = datetime.fromtimestamp(edit_dt, tz=timezone.utc).isoformat()
-        else:
-            edited_iso = now_iso
+        edited_at = _edit_time(message)
+        edited_iso = now_iso if edited_at is None else edited_at.isoformat()
     try:
         service.repository.upsert_group_member(
             chat_id=message.chat.id,
@@ -70,6 +76,7 @@ def _capture_group_message(
             sent_at=sent_dt.isoformat(),
             now=now_iso,
             edited_at=edited_iso,
+            revision=revision,
         )
     except Exception:
         logger.warning(
@@ -103,14 +110,9 @@ def build_message_router(
 ) -> Router:
     router = Router(name="messages")
 
-    async def moderate_incoming(message: Message) -> None:
-        if (
-            message.from_user is None
-            or message.from_user.is_bot
-            or message.chat.type not in {"group", "supergroup"}
-            or message.chat.id not in allowed_group_ids
-        ):
-            return
+    def received(message: Message, update: Update | None, *, edited: bool) -> MessageInput:
+        """Before the first request: from now on every result about an older text is outdated."""
+        assert message.from_user is not None
         incoming = MessageInput(
             chat_id=message.chat.id,
             message_id=message.message_id,
@@ -120,6 +122,20 @@ def build_message_router(
             text=message.text or message.caption or "",
             media_type=message.content_type if message.content_type != "text" else None,
         )
+        return replace(incoming, revision=service.repository.register_message_revision(
+            incoming, (_edit_time(message) if edited else None) or _as_utc(message.date), edited=edited,
+            update_id=None if update is None else update.update_id,
+        ))
+
+    async def moderate_incoming(message: Message, event_update: Update | None = None) -> None:
+        if (
+            message.from_user is None
+            or message.from_user.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id not in allowed_group_ids
+        ):
+            return
+        incoming = received(message, event_update, edited=False)
         is_group_admin = False
         try:
             is_group_admin = await service.gateway.is_group_administrator(
@@ -127,6 +143,8 @@ def build_message_router(
             )
             if is_group_admin:
                 event_id = service.record_administrator_message(incoming)
+                if event_id is None:
+                    return
                 logger.info(
                     "message.administrator_recorded chat_id=%s message_id=%s user_id=%s event_id=%s",
                     message.chat.id,
@@ -162,6 +180,8 @@ def build_message_router(
                 incoming,
                 force_llm_review=is_first_observed,
             )
+            if outcome.superseded:
+                return
             logger.info(
                 "message.moderated chat_id=%s message_id=%s action=%s event_id=%s",
                 message.chat.id,
@@ -229,7 +249,7 @@ def build_message_router(
                         message.chat.id, message.message_id, error,
                     )
                 return
-            _capture_group_message(service, message, is_edit=False)
+            _capture_group_message(service, message, revision=incoming.revision, is_edit=False)
             if outcome is not None and outcome.verdict is None and (
                 outcome.signals.is_suspicious or outcome.signals.requires_semantic_review
             ):
@@ -237,7 +257,7 @@ def build_message_router(
                 return
             await replies.handle(message)
 
-    async def capture_edited_message(message: Message) -> None:
+    async def capture_edited_message(message: Message, event_update: Update | None = None) -> None:
         if (
             message.from_user is None
             or message.from_user.is_bot
@@ -245,22 +265,14 @@ def build_message_router(
             or message.chat.id not in allowed_group_ids
         ):
             return
-        incoming = MessageInput(
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            user_id=message.from_user.id,
-            username=message.from_user.username,
-            display_name=message.from_user.full_name,
-            text=message.text or message.caption or "",
-            media_type=message.content_type if message.content_type != "text" else None,
-        )
+        incoming = received(message, event_update, edited=True)
         try:
             is_group_admin = await service.gateway.is_group_administrator(
                 message.chat.id, message.from_user.id
             )
             if is_group_admin:
                 _ = service.record_administrator_message(incoming)
-                _capture_group_message(service, message, is_edit=True)
+                _capture_group_message(service, message, revision=incoming.revision, is_edit=True)
                 return
         except Exception as error:
             logger.warning(
@@ -272,6 +284,8 @@ def build_message_router(
             return
 
         outcome = await service.moderate(incoming, force_llm_review=False)
+        if outcome.superseded:
+            return
         if outcome.action is Action.NEEDS_REVIEW:
             try:
                 _ = service.repository.invalidate_group_message(
@@ -279,6 +293,7 @@ def build_message_router(
                     message.message_id,
                     "invalidated",
                     datetime.now(timezone.utc).isoformat(),
+                    revision=incoming.revision,
                 )
             except Exception:
                 logger.warning(
@@ -315,7 +330,7 @@ def build_message_router(
                     )
             return
         if outcome.action in {Action.ALLOW, Action.RELEASE}:
-            _capture_group_message(service, message, is_edit=True)
+            _capture_group_message(service, message, revision=incoming.revision, is_edit=True)
 
     _ = router.message.register(moderate_incoming)
     _ = router.edited_message.register(capture_edited_message)

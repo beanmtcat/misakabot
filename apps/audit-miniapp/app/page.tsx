@@ -27,11 +27,13 @@ type AuditEvent = {
   id: string; time: string; user: string; username: string; status: Status; risk: Risk;
   category: string; confidence: number | null; isAdvertisement: boolean | null; ruleScore: number; message: string; normalized: string;
   evidence: string[]; source: string; action: string; reviewedBy: string | null; reviewedAt: string | null;
+  contentVersion?: number; reviewStatus: string; decisionVersion?: number; canRestore: boolean;
 };
 
 type ApiEvent = {
   id: number; chat_id: number; user_id: number; username?: string | null; raw_text: string;
   normalized_text: string; action: string; review_status: string; created_at: string; reviewed_by_user_id?: number | null; reviewed_at?: string | null;
+  content_version?: number; ban_carried_out?: number; decision_version?: number; member_blocked?: number;
   signals?: { score?: number; reasons?: string[] } | null;
   verdict?: { is_ad?: boolean; category?: string; confidence?: number; evidence?: string[] } | null;
 };
@@ -64,7 +66,7 @@ function mapEvent(event: ApiEvent): AuditEvent {
   const administratorRecorded = event.signals?.reasons?.includes('群管理员发言：仅记录，跳过审核') ?? false;
   const status: Status = event.action === 'permanent_ban'
     ? '已封禁'
-    : event.review_status === 'false_positive' || event.action === 'release'
+    : event.action === 'release' || (event.review_status === 'false_positive' && event.action !== 'allow')
       ? '已恢复'
       : event.review_status === 'pending' || event.action === 'needs_review'
         ? '待复核'
@@ -87,7 +89,12 @@ function mapEvent(event: ApiEvent): AuditEvent {
     normalized: event.normalized_text || '—',
     evidence: [...(event.signals?.reasons || []), ...(event.verdict?.evidence || [])],
     source: administratorRecorded ? '群管理员发言（仅记录）' : event.verdict ? '大模型裁决' : '规则初筛',
-    action: status === '已封禁' ? '删除消息 · 永久封禁' : status === '待复核' ? '等待管理员复核 · 消息保持可见' : status === '已恢复' ? '已恢复发言权限' : status === '历史隔离' ? '历史策略：消息已删除并临时禁言' : '已放行 · 未执行 Telegram 处置',
+    action: status === '已封禁' ? '删除消息 · 永久封禁' : status === '待复核' ? (event.ban_carried_out === 2 ? '封禁状态尚未确认 · 请重新恢复或确认封禁' : event.ban_carried_out ? '该用户已封禁 · 本条消息仍待处理' : event.member_blocked ? '该用户已在封禁名单中 · 本条消息仍待处理' : '等待管理员复核 · 消息保持可见') : status === '已恢复' ? '已恢复发言权限' : status === '历史隔离' ? '历史策略：消息已删除并临时禁言' : event.action === 'allow' && event.ban_carried_out ? '仅放行消息 · 该用户的封禁尚未解除' : '已放行 · 未执行 Telegram 处置',
+    contentVersion: event.content_version,
+    reviewStatus: event.review_status,
+    decisionVersion: event.decision_version,
+    // The message was allowed after an edit, but the ban for its earlier text is still there.
+    canRestore: status === '已放行' && !!event.ban_carried_out,
     reviewedBy: typeof event.reviewed_by_user_id === 'number' ? `用户 ${event.reviewed_by_user_id}` : null,
     reviewedAt: event.reviewed_at ? new Date(event.reviewed_at).toLocaleString('zh-CN', { hour12: false }) : null,
   };
@@ -173,6 +180,7 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
   const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [refreshCount, setRefreshCount] = useState(0);
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const requestGeneration = useRef(0);
   const loadingMore = useRef(false);
@@ -185,13 +193,13 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
         if (cancelled) return;
         const mapped = page.items.map(mapEvent);
         setEvents(mapped);
-        setSelectedId(mapped[0]?.id || '');
+        setSelectedId((current) => mapped.some((event) => event.id === current) ? current : mapped[0]?.id || '');
         setNextBeforeId(page.next_before_id);
         setHasMore(page.next_before_id !== null);
       })
       .catch((error: Error) => { if (!cancelled) setNotice(error.message || '加载审计日志失败。'); });
     return () => { cancelled = true; };
-  }, [pageContext, tab]);
+  }, [pageContext, tab, refreshCount]);
 
   useEffect(() => {
     if (!pageContext) return;
@@ -200,7 +208,7 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
       .then((value) => { if (!cancelled) setSummary(value); })
       .catch((error: Error) => { if (!cancelled) setNotice(error.message || '加载审计汇总失败。'); });
     return () => { cancelled = true; };
-  }, [pageContext]);
+  }, [pageContext, refreshCount]);
 
   const loadMore = useCallback(async () => {
     if (!hasMore || !nextBeforeId || loadingMore.current) return;
@@ -226,13 +234,25 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
     }
   }, [hasMore, nextBeforeId, pageContext, tab]);
 
-  function selectTab(label: string) {
-    if (label === tab) return;
+  function dropLoadedPages() {
     requestGeneration.current += 1;
     loadingMore.current = false;
     setIsLoadingMore(false);
     setHasMore(false);
     setNextBeforeId(null);
+  }
+
+  // What was shown is outdated, so nothing may be decided from it: the detail has to be opened again.
+  function refresh() {
+    dropLoadedPages();
+    setMobileDetailOpen(false);
+    setEvents([]);
+    setRefreshCount((count) => count + 1);
+  }
+
+  function selectTab(label: string) {
+    if (label === tab) return;
+    dropLoadedPages();
     setEvents([]);
     setSelectedId('');
     setMobileDetailOpen(false);
@@ -261,7 +281,7 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
     setSelectedId(eventId);
     setMobileDetailOpen(true);
   }
-  async function updateSelected(status: Status, action: string) {
+  async function updateSelected(status: Status) {
     if (!selected) return;
     const telegram = (window as Window & { Telegram?: { WebApp?: { initData?: string } } }).Telegram;
     const initData = telegram?.WebApp?.initData;
@@ -274,12 +294,16 @@ function AuditDashboard({ pageContext, groupTitle }: { pageContext: PageContext;
       const response = await fetch(`${apiBase}/v1/audit/events/${eventId}/${endpoint}?chat_id=${encodeURIComponent(chatId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData },
-        body: JSON.stringify({ note: '由审计 Mini App 操作' }),
+        body: JSON.stringify({ note: '由审计 Mini App 操作', content_version: selected.contentVersion, review_status: selected.reviewStatus, decision_version: selected.decisionVersion }),
       });
-      if (!response.ok) throw new Error(await errorDetail(response, '操作失败'));
-      setEvents((current) => current.map((item) => item.id === selected.id ? { ...item, status, action } : item));
-      if (pageContext) fetchAuditSummary(pageContext).then(setSummary).catch(() => undefined);
-      setNotice(status === '已恢复' ? '已标记为误封。' : '已确认封禁并写入审计记录。');
+      if (!response.ok) {
+        const detail = await errorDetail(response, '操作失败');
+        // Edited or changed meanwhile, or only partly carried out.
+        if (response.status === 409 || response.status === 502) refresh();
+        throw new Error(detail);
+      }
+      refresh(); // the other events of this member have changed as well
+      setNotice(status === '已恢复' ? '已恢复该用户的权限。' : '已确认封禁并写入审计记录。');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '操作失败。');
     }
@@ -321,13 +345,13 @@ function DetailDialog({ children, onClose }: { children: React.ReactNode; onClos
   return <dialog ref={ref} onCancel={onClose} aria-label="审计事件详情" className="fixed inset-0 m-0 h-dvh max-h-none w-screen max-w-none border-0 bg-transparent p-3 text-[#152936] backdrop:bg-[#102530]/45 backdrop:backdrop-blur-[2px]">{children}</dialog>;
 }
 
-function EventDetail({ event, onAction }: { event: AuditEvent; onAction: (status: Status, action: string) => void }) {
+function EventDetail({ event, onAction }: { event: AuditEvent; onAction: (status: Status) => void }) {
   const isReviewable = event.status === '待复核' || event.status === '历史隔离';
   return <div><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-semibold tracking-[0.13em] text-[#6d8793]">事件详情</p><h2 className="mt-1 text-lg font-bold">{event.id}</h2></div><span className={`rounded-full px-2.5 py-1 text-xs font-bold ring-1 ring-inset ${statusStyle[event.status]}`}>{event.status}</span></div>
     <div className="mt-5 space-y-4 text-sm"><DetailRow icon={<UserRound />} label="发送者" value={`${event.user} ${event.username}`} /><DetailRow icon={<Clock3 />} label="发生时间" value={`今天 ${event.time}`} /><DetailRow icon={<Bot />} label="判定来源" value={event.source} /><DetailRow icon={<Activity />} label={event.confidence !== null ? (event.isAdvertisement ? '广告置信度' : '非广告判断置信度') : '规则风险分'} value={event.confidence !== null ? `${Math.round(event.confidence * 100)}% · ${event.category}` : `${event.ruleScore} 分 · 未经 AI 判定`} />{event.reviewedBy && <DetailRow icon={<ShieldCheck />} label="处理管理员" value={`${event.reviewedBy}${event.reviewedAt ? ` · ${event.reviewedAt}` : ''}`} />}</div>
     <div className="mt-5 rounded-xl border border-[#e0e9eb] bg-[#f6f9fa] p-3.5"><p className="mb-2 text-xs font-semibold text-[#66808c]">原始消息</p><p className="text-sm leading-6 text-[#264351]">{event.message}</p><p className="mt-3 border-t border-[#e0e9eb] pt-3 text-xs leading-5 text-[#718995]">归一化：{event.normalized}</p></div>
     <div className="mt-5"><p className="mb-2 text-xs font-semibold text-[#66808c]">判定证据</p><div className="flex flex-wrap gap-2">{event.evidence.map((item) => <span key={item} className="rounded-lg bg-[#e9f5f3] px-2.5 py-1.5 text-xs font-semibold text-[#17776e]">{item}</span>)}</div></div>
-    <div className="mt-5 border-t border-[#e3ebed] pt-4"><p className="mb-3 text-xs text-[#728b96]">当前动作：{event.action}</p>{isReviewable ? <div className="grid grid-cols-2 gap-2"><Button variant="outline" onClick={() => onAction('已恢复', '解除限制 · 标记为误封')} className="border-[#b9d3d4] text-[#23626a]"><X />误封恢复</Button><Button onClick={() => onAction('已封禁', '删除消息 · 永久封禁')} className="bg-[#c94656] text-white hover:bg-[#b83e4d]"><Check />确认封禁</Button></div> : <Button variant="outline" className="w-full border-[#d6e0e4] text-[#456070]"><Link2 />复制事件编号</Button>}</div>
+    <div className="mt-5 border-t border-[#e3ebed] pt-4"><p className="mb-3 text-xs text-[#728b96]">当前动作：{event.action}</p>{isReviewable ? <div className="grid grid-cols-2 gap-2"><Button variant="outline" onClick={() => onAction('已恢复')} className="border-[#b9d3d4] text-[#23626a]"><X />误封恢复</Button><Button onClick={() => onAction('已封禁')} className="bg-[#c94656] text-white hover:bg-[#b83e4d]"><Check />确认封禁</Button></div> : event.canRestore ? <Button variant="outline" onClick={() => onAction('已恢复')} className="w-full border-[#b9d3d4] text-[#23626a]"><X />解除该用户的封禁</Button> : <Button variant="outline" className="w-full border-[#d6e0e4] text-[#456070]"><Link2 />复制事件编号</Button>}</div>
   </div>;
 }
 

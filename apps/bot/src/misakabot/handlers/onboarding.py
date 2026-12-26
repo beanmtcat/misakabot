@@ -68,6 +68,9 @@ def build_onboarding_router(
         was_member = is_active_chat_member(event.old_chat_member)
         is_member = is_active_chat_member(event.new_chat_member)
         member = event.new_chat_member.user
+        if old_status == "kicked" and new_status != "kicked":
+            # Whoever lifted it. Late news of an earlier unban only means that a ban is sent once more.
+            _ = onboarding.repository.doubt_bans(event.chat.id, member.id)
         if (
             not was_member
             and is_member

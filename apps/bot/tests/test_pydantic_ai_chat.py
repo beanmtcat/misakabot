@@ -655,7 +655,7 @@ class MessageCaptureAndInvalidationRoutingTests(unittest.IsolatedAsyncioTestCase
     async def test_duplicate_edit_and_ad_invalidation_lifecycle(self) -> None:
         now = datetime.now(timezone.utc)
         self.service.moderate.return_value = Mock(
-            action=Action.ALLOW, verdict=None,
+            action=Action.ALLOW, verdict=None, superseded=False,
             signals=detect_suspicion(normalize_message("正常消息")), event_id=1,
         )
         msg_payload = {
@@ -693,7 +693,7 @@ class MessageCaptureAndInvalidationRoutingTests(unittest.IsolatedAsyncioTestCase
         cutoff = (now - timedelta(hours=24)).isoformat()
         # First allow normal message #89
         self.service.moderate.return_value = Mock(
-            action=Action.ALLOW, verdict=None,
+            action=Action.ALLOW, verdict=None, superseded=False,
             signals=detect_suspicion(normalize_message("正常提问")), event_id=1,
         )
         base_msg = {
@@ -708,7 +708,7 @@ class MessageCaptureAndInvalidationRoutingTests(unittest.IsolatedAsyncioTestCase
         # Now user edits #89 into an ad -> moderation flags NEEDS_REVIEW
         self.service.moderate.reset_mock()
         self.service.moderate.return_value = Mock(
-            action=Action.NEEDS_REVIEW, verdict=None,
+            action=Action.NEEDS_REVIEW, verdict=None, superseded=False,
             signals=detect_suspicion(normalize_message("出 微信号 抖音号 QQ号")), event_id=2,
         )
         self.gateway.send_moderation_review = AsyncMock(return_value=999)

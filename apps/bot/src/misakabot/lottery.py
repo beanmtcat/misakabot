@@ -36,7 +36,9 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from .checkin import is_checkin_trigger, strip_bot_address
 from .gateway import sanitize_display_name
 from .database import DatabaseConnection
-from .repository import GONE_MEMBERS, AuditRepository, database_integer
+from .database import database_integer
+from .repository import AuditRepository
+from .verification_store import GONE_MEMBERS
 
 P = ParamSpec("P")
 T = TypeVar("T")

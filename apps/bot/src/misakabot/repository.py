@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
-import secrets
 import logging
-from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+import secrets
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from math import ceil
+from datetime import datetime, timezone
+from enum import IntEnum
 from pathlib import Path
 from typing import Literal, LiteralString, cast
 
@@ -16,48 +17,29 @@ from typing_extensions import override
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
-from .database import DatabaseConnection, PostgresConnection, SqliteConnection
+from .database import (
+    DatabaseConnection, PostgresConnection, SqliteConnection, database_integer, optional_text as _optional_text,
+    optional_timestamp as _optional_timestamp,
+)
 from .domain import (
     Action,
-    DirectJoinInput,
-    FOREVER,
     ExtractionCursorRecord,
     GROUP_RULE_CONFIRMATION_TYPES,
     GroupMemberAliasRecord,
     GroupMemberRecord,
     GroupMessageRecord,
-    MAX_GROUP_CHALLENGE_ATTEMPTS,
-    JoinRequestInput,
     LongTermMemoryRecord,
     MemoryCommandClarificationRecord,
     MessageInput,
     ModerationVerdict,
     NormalizedMessage,
-    OnboardingState,
     ReviewStatus,
     SubjectiveNoteRecord,
     SuspicionSignals,
     UserMemoryOptInRecord,
 )
-
-
-def database_integer(value: object) -> int:
-    """Validate integer database fields before passing them to Telegram APIs."""
-    if isinstance(value, (int, str)):
-        return int(value)
-    raise TypeError(f"Expected an integer database field, got {type(value).__name__}")
-
-
-def _optional_text(value: object) -> str | None:
-    if value is None or isinstance(value, str):
-        return value
-    raise TypeError(f"Expected a text database field, got {type(value).__name__}")
-
-
-def _optional_timestamp(value: object) -> str | None:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return _optional_text(value)
+from .normalizer import normalize_message
+from .verification_store import VerificationStore
 
 
 def normalize_alias(alias: str) -> str:
@@ -88,14 +70,6 @@ def _json_str_list(value: object) -> tuple[str, ...]:
     return tuple(item for item in items if isinstance(item, str) and item)
 
 
-LONG_AGO = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
-def _whole_second(timestamp: str) -> str:
-    """Telegram sends whole seconds, so a time of our own must not look later than what follows it."""
-    return datetime.fromisoformat(timestamp).replace(microsecond=0).isoformat()
-
-
 def _json_str_dict(value: object) -> dict[str, str]:
     if isinstance(value, str):
         try:
@@ -115,179 +89,62 @@ def _json_str_dict(value: object) -> dict[str, str]:
 
 
 @dataclass(frozen=True)
-class GroupChallengeResolution:
-    chat_id: int | None
-    user_id: int | None
-    message_id: int | None
-    accepted: bool
-    terminal: bool
-    attempts_left: int
-    expires_at: str | None = None
-    decided_at: str | None = None  # when this challenge was first settled
-
-
-@dataclass(frozen=True)
-class GroupChallengeDecision:
-    """A settled challenge whose Telegram action was never confirmed."""
-
-    chat_id: int
-    user_id: int
-    message_id: int | None
-    approved: bool
-    token_hash: str | None
-    decided_at: str
-
-
-@dataclass(frozen=True)
-class GroupChallengeSnapshot:
-    state: OnboardingState
-    token_hash: str | None
-    expires_at: str | None
-    attempts: int
-    message_id: int | None
-    remaining_seconds: int | None
-    held_until: str | None = None
-    # Whether the member was ever really put under the verification restriction. Without that, an
-    # unrestricted member is not one whom an administrator let in.
-    was_held: bool = False
-    # Whether somebody else was seen changing that restriction. An administrator's own permanent
-    # mute looks exactly like it, so the expiry alone cannot tell.
-    hold_replaced: bool = False
-    # The end of the mute that the verification restriction took the place of, or PRIOR_MUTE_UNKNOWN.
-    prior_mute: str | None = None
-    # The end of our restriction that an earlier membership, left before its release, still carries.
-    left_hold: str | None = None
-    # How often somebody else was reported changing the restriction; tells an outdated lookup.
-    changes: int = 0
-    # What the challenge was before a block of the account, and nothing else, turned it into a rejection.
-    blocked_state: str | None = None
-
-
-# Telegram could not say whether the member was muted already when the restriction was set.
-PRIOR_MUTE_UNKNOWN = "unknown"
-
-# Why a member still has to get the second-stage question: the approval was sent and its result is
-# not known, or the member is known to have joined. Stored with an identity of its own, so that a
-# late answer about an earlier admission never touches a newer one. Creating the challenge clears it.
-_ADMISSION_APPROVING = "approving:"
-_ADMISSION_JOINED = "joined:"
-
-
-def approving_admission(token_hash: str) -> str:
-    """The admission that consuming this first-stage token began."""
-    return _ADMISSION_APPROVING + token_hash
-
-
-def _joined_admission() -> str:
-    return _ADMISSION_JOINED + secrets.token_hex(8)
-
-
-@dataclass(frozen=True)
-class OwedChallenge:
-    chat_id: int
-    user_id: int
-    username: str | None
-    verification_flow: str
-    admission: str
-    member_since: datetime | None
-    updated_at: str
-
-    @property
-    def is_approving(self) -> bool:
-        return self.admission.startswith(_ADMISSION_APPROVING)
-
-
-# The member came back after the departure that is being recorded, and was still taken for known:
-# a join that began the retired membership itself is not one.
-_CAME_BACK: LiteralString = """EXISTS (
-        SELECT 1 FROM member_joins j
-        WHERE j.chat_id=member_onboarding.chat_id AND j.user_id=member_onboarding.user_id AND j.joined_at>=%s
-          AND (member_onboarding.verification_session_at IS NULL
-               OR j.joined_at>member_onboarding.verification_session_at)
-    )"""
-
-# Whether a join request (chat, user, time; five times over) is from before a newer request, a join,
-# a departure or a first stage that was passed: any of those has already settled it. An approval
-# whose result is not known proves no join, so there only the time of its own application counts.
-# A repeated report of an application that has already got further is settled as well.
-_REQUEST_SUPERSEDED: LiteralString = """
-    SELECT 1 AS found FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at>%s
-    UNION ALL SELECT 1 FROM member_joins WHERE chat_id=%s AND user_id=%s AND joined_at>%s
-    UNION ALL SELECT 1 FROM member_departures WHERE chat_id=%s AND user_id=%s AND left_at>%s
-    UNION ALL SELECT 1 FROM member_onboarding WHERE chat_id=%s AND user_id=%s
-      AND CASE WHEN substr(verification_admission, 1, 10)='approving:'
-               THEN COALESCE(verification_requested_at, verification_session_at)
-               ELSE verification_session_at END>%s
-    UNION ALL SELECT 1 FROM member_onboarding WHERE chat_id=%s AND user_id=%s AND verification_requested_at=%s
-      AND state IN ('secondary_verification_pending', 'pending_first_message', 'observing')
-"""
-
-# Whether the first stage in this row (or its approval on the way) is still about the latest thing
-# known of the member: Telegram identifies requests by group and member only, so acting on an older
-# one hits the newer. Rows from before the time of the application was stored have the next best one.
-_APPLICATION_CURRENT: LiteralString = """(
-    member_onboarding.verification_flow<>'join_request' OR (
-        NOT EXISTS (
-            SELECT 1 FROM join_request_events e
-            WHERE e.chat_id=member_onboarding.chat_id AND e.user_id=member_onboarding.user_id
-              AND e.requested_at>COALESCE(member_onboarding.verification_requested_at,
-                  CASE WHEN member_onboarding.verification_admission IS NULL THEN member_onboarding.updated_at
-                       ELSE member_onboarding.verification_session_at END))
-        AND NOT EXISTS (
-            SELECT 1 FROM member_departures d
-            WHERE d.chat_id=member_onboarding.chat_id AND d.user_id=member_onboarding.user_id
-              AND d.left_at>COALESCE(member_onboarding.verification_requested_at,
-                  CASE WHEN member_onboarding.verification_admission IS NULL THEN member_onboarding.updated_at
-                       ELSE member_onboarding.verification_session_at END))
-    )
-)"""
-
-# Why an accepted application is still without its link: Telegram did not say whether the member had left.
-_MEMBERSHIP_UNKNOWN = "member_lookup_failed"
-
-# Members of a group whose last recorded departure was not followed by a join.
-GONE_MEMBERS: LiteralString = """
-    SELECT d.user_id FROM member_departures d
-    WHERE d.chat_id=%s
-      AND NOT EXISTS (
-          SELECT 1 FROM member_joins j WHERE j.chat_id=d.chat_id AND j.user_id=d.user_id
-            AND (j.joined_at>d.left_at OR (j.joined_at=d.left_at AND d.rejoined=1)))
-      -- The report of the join can be lost; whoever has passed the second stage since is a member.
-      AND NOT EXISTS (
-          SELECT 1 FROM member_onboarding o WHERE o.chat_id=d.chat_id AND o.user_id=d.user_id
-            AND o.joined_at>d.left_at AND o.state IN ('pending_first_message', 'observing')
-            AND o.verification_admission IS NULL)
-"""
-
-# A departure from before the membership that the challenge is about has nothing to do with it.
-# Challenges from before its start was stored are recognised by having been held after the last join.
-_DEPARTURE_IS_CURRENT: LiteralString = """
-    AND COALESCE(%s >= COALESCE(verification_session_at, (
-        SELECT j.joined_at FROM member_joins j
-        WHERE j.chat_id=member_onboarding.chat_id AND j.user_id=member_onboarding.user_id
-          AND member_onboarding.verification_held_at >= j.joined_at
-    )), TRUE)
-"""
-
-
-@dataclass(frozen=True)
 class ModerationReviewTarget:
     event_id: int
     chat_id: int
     message_id: int
     user_id: int
     content_version: int = 1
+    claim: str | None = None
 
 
-def _in_chats(chat_ids: frozenset[int] | None) -> tuple[LiteralString, tuple[int, ...]]:
-    """An additional condition limiting a query to these groups; None means every group."""
-    if chat_ids is None:
-        return "", ()
-    placeholders: list[LiteralString] = ["%s"] * len(chat_ids)
-    return " AND chat_id IN (" + ", ".join(placeholders) + ")", tuple(chat_ids)
+# Once, when the source of a join is first kept: joins of 16638f8 and before that Telegram certainly
+# reported. Needed only for those in the very second of the application, which could also stand for a
+# lookup. A lookup of that kind needs a verified membership from before the application. Here the
+# application began the record itself (from a private chat), and its join led to the question of a
+# reported join. All others keep NULL, "not known": a wrong guess would mute a member twice.
+_RECOVER_REPORTED_JOINS: LiteralString = """
+    UPDATE member_joins SET reported=1 WHERE reported IS NULL AND EXISTS (
+        SELECT 1 FROM member_onboarding m
+        WHERE m.chat_id=member_joins.chat_id AND m.user_id=member_joins.user_id
+          AND m.verification_flow='direct_join' AND m.user_chat_id<>m.chat_id
+          AND m.verification_requested_at=member_joins.joined_at
+          AND m.verification_session_at=member_joins.joined_at
+          AND m.created_at>=member_joins.joined_at
+    ) AND NOT EXISTS (
+        SELECT 1 FROM member_departures d
+        WHERE d.chat_id=member_joins.chat_id AND d.user_id=member_joins.user_id
+          AND d.left_at>=member_joins.joined_at
+    )
+"""
 
 
-class AuditRepository:
+# Shown as the evidence of an event whose text was edited, until the new one has been judged.
+_EDIT_UNJUDGED = "消息已被编辑，新内容尚未完成自动审核"
+
+EditedContent = Literal["review", "judging", "allowed", "decided"]
+
+
+def edited_content_notice(content: EditedContent, *, banned: bool) -> str:
+    """What administrators are told about the new text of a message that was edited meanwhile."""
+    if content == "review":
+        return "新内容仍需单独审核"
+    if content == "judging":
+        return "新内容正在自动审核，结果请以审计页为准"
+    notice = "新内容已自动放行" if content == "allowed" else "新内容已有审核结果，请查看审计页"
+    return notice + ("；该用户仍被封禁，如需解除，请在审计页「全部」中打开本条恢复成员，或使用 /unban" if banned else "")
+
+
+class OutstandingBan(IntEnum):
+    """What is known about the ban of a member for one audit event (``ban_carried_out``)."""
+
+    NONE = 0
+    STANDS = 1
+    # A ban or an unban is on its way, or its result was lost: Telegram may or may not ban the member.
+    IN_DOUBT = 2
+
+
+class AuditRepository(VerificationStore):
     def __init__(self, database_path: str | Path) -> None:
         self.database_path: str = str(database_path)
 
@@ -295,6 +152,7 @@ class AuditRepository:
     def is_postgres(self) -> bool:
         return False
 
+    @override
     def _connect(self) -> DatabaseConnection:
         return SqliteConnection(self.database_path)
 
@@ -368,6 +226,35 @@ class AuditRepository:
                 _ = connection.execute(
                     "ALTER TABLE moderation_events ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1"
                 )
+            if "ban_carried_out" not in moderation_columns:
+                _ = connection.execute(
+                    "ALTER TABLE moderation_events ADD COLUMN ban_carried_out INTEGER NOT NULL DEFAULT 0"
+                )
+            if "decision_version" not in moderation_columns:
+                _ = connection.execute(
+                    "ALTER TABLE moderation_events ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 0"
+                )
+            if "review_claim" not in moderation_columns:
+                _ = connection.execute("ALTER TABLE moderation_events ADD COLUMN review_claim TEXT")
+            _ = connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS message_revisions (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    revision INTEGER NOT NULL,
+                    judged INTEGER NOT NULL DEFAULT 0,
+                    content TEXT NOT NULL,
+                    changed_at TEXT NOT NULL,
+                    edited INTEGER NOT NULL,
+                    update_id INTEGER,
+                    received_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, message_id)
+                )
+                """
+            )
+            _ = connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_revisions_received ON message_revisions(received_at)"
+            )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(member_onboarding)")}
             if "verification_flow" not in columns:
                 _ = connection.execute(
@@ -850,10 +737,16 @@ class AuditRepository:
                     chat_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
                     joined_at TEXT NOT NULL,
+                    reported INTEGER,
                     PRIMARY KEY(chat_id, user_id)
                 )
                 """
             )
+            joins_without_source = "reported" not in {
+                row[1] for row in connection.execute("PRAGMA table_info(member_joins)")
+            }
+            if joins_without_source:
+                _ = connection.execute("ALTER TABLE member_joins ADD COLUMN reported INTEGER")
             _ = connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS member_departures (
@@ -982,6 +875,8 @@ class AuditRepository:
                     ON moderation_events(chat_id, user_id, created_at)
                 """
             )
+            if joins_without_source:
+                _ = connection.execute(_RECOVER_REPORTED_JOINS)
             connection.commit()
 
     @staticmethod
@@ -1035,82 +930,10 @@ class AuditRepository:
             raise
         connection.commit()
 
-    @contextmanager
-    def write_transaction(self, lock_key: int) -> Generator[DatabaseConnection]:
-        """Run one short transaction, serialised against others using the same key."""
-        with closing(self._connect()) as connection:
-            self._lock_for_write(connection, lock_key)
-            try:
-                yield connection
-            except BaseException:
-                connection.rollback()
-                raise
-            connection.commit()
-
+    @override
     def _lock_for_write(self, connection: DatabaseConnection, lock_key: int) -> None:
         del lock_key  # SQLite has a single writer, so its write lock already covers every key.
         _ = connection.execute("BEGIN IMMEDIATE")
-
-    def record_member_join(self, chat_id: int, user_id: int, joined_at: datetime) -> None:
-        """Remember the latest confirmed join; replays of older events never change it."""
-        _ = self.execute_write(
-            """
-            INSERT INTO member_joins(chat_id, user_id, joined_at) VALUES (%s, %s, %s)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET joined_at=excluded.joined_at
-            WHERE excluded.joined_at > member_joins.joined_at
-            """,
-            (chat_id, user_id, joined_at.astimezone(timezone.utc).isoformat()),
-        )
-
-    def record_member_departure(self, chat_id: int, user_id: int, left_at: str) -> None:
-        """Remember the latest departure, so that an older join arriving late is recognised.
-
-        Under the lock of the group: new challenges and lottery results see it, or come first.
-        """
-        with self.write_transaction(chat_id) as connection:
-            _ = connection.execute(
-                """
-                INSERT INTO member_departures(chat_id, user_id, left_at) VALUES (%s, %s, %s)
-                ON CONFLICT(chat_id, user_id) DO UPDATE SET left_at=excluded.left_at, rejoined=0
-                WHERE excluded.left_at > member_departures.left_at
-                """,
-                (chat_id, user_id, left_at),
-            )
-
-    def confirm_same_second_rejoin(self, chat_id: int, user_id: int, joined_at: datetime) -> bool:
-        """Telegram said that the member is back after a departure with the very same time.
-
-        Times cannot tell that later, so it is stored. False if the member has left again since.
-        """
-        with self.write_transaction(chat_id) as connection:
-            return connection.execute(
-                "UPDATE member_departures SET rejoined=1 WHERE chat_id=%s AND user_id=%s AND left_at=%s",
-                (chat_id, user_id, joined_at.astimezone(timezone.utc).isoformat()),
-            ).rowcount == 1
-
-    def rejoined_in_the_same_second(self, chat_id: int, user_id: int, left_at: str) -> bool:
-        """Whether this departure was already recorded and is known to be over."""
-        return self.query_one(
-            """
-            SELECT 1 AS found FROM member_departures
-            WHERE chat_id=%s AND user_id=%s AND left_at=%s AND rejoined=1
-            """,
-            (chat_id, user_id, left_at),
-        ) is not None
-
-    def forget_same_second_rejoin(self, chat_id: int, user_id: int, left_at: str) -> None:
-        with self.write_transaction(chat_id) as connection:
-            _ = connection.execute(
-                "UPDATE member_departures SET rejoined=0 WHERE chat_id=%s AND user_id=%s AND left_at=%s",
-                (chat_id, user_id, left_at),
-            )
-
-    def member_left_at(self, chat_id: int, user_id: int) -> datetime | None:
-        row = self.query_one(
-            "SELECT left_at FROM member_departures WHERE chat_id=%s AND user_id=%s", (chat_id, user_id)
-        )
-        left_at = None if row is None else _optional_timestamp(row["left_at"])
-        return None if left_at is None else datetime.fromisoformat(left_at)
 
     def record(
         self,
@@ -1121,6 +944,31 @@ class AuditRepository:
         action: Action,
         review_status: ReviewStatus,
     ) -> int:
+        """Store the result of a review; for messages without a registered revision."""
+        stored = self.record_judgement(incoming, normalized, signals, verdict, action, review_status)
+        if stored is not None:
+            return stored[0]
+        row = self.query_one(  # somebody has decided about this text already
+            "SELECT id FROM moderation_events WHERE chat_id=%s AND message_id=%s", (incoming.chat_id, incoming.message_id)
+        )
+        if row is None:
+            raise RuntimeError("Saved moderation event was not found")
+        return database_integer(row["id"])
+
+    def record_judgement(
+        self,
+        incoming: MessageInput,
+        normalized: NormalizedMessage,
+        signals: SuspicionSignals,
+        verdict: ModerationVerdict | None,
+        action: Action,
+        review_status: ReviewStatus,
+    ) -> tuple[int, int] | None:
+        """Store the result of a review and return the event with its content version.
+
+        None, changing nothing, if the text it is about is no longer the latest one of the message,
+        or an administrator has decided about it in the meantime.
+        """
         now = incoming.sent_at.isoformat()
         payload = None if verdict is None else json.dumps(
             {
@@ -1131,8 +979,10 @@ class AuditRepository:
                 "reason": verdict.reason,
             }, ensure_ascii=False,
         )
-        with closing(self._connect()) as connection:
-            _ = connection.execute(
+        with self.write_transaction(incoming.chat_id) as connection:
+            if not self._is_latest(connection, incoming.chat_id, incoming.message_id, incoming.revision):
+                return None
+            stored = connection.execute(
                 """
                 INSERT INTO moderation_events (
                     chat_id, message_id, user_id, username, raw_text, normalized_text,
@@ -1166,6 +1016,8 @@ class AuditRepository:
                         WHEN moderation_events.raw_text <> excluded.raw_text THEN NULL
                         ELSE moderation_events.reviewed_at
                     END,
+                    decision_version=moderation_events.decision_version + 1,
+                    review_claim=NULL,
                     updated_at=excluded.updated_at
                 WHERE moderation_events.review_status <> 'confirmed'
                   AND (
@@ -1181,15 +1033,136 @@ class AuditRepository:
                     self._json_value(payload) if payload is not None else None,
                     action.value, review_status.value, now, now,
                 ),
-            )
-            connection.commit()
+            ).rowcount == 1
+            if incoming.revision is not None:
+                _ = connection.execute(
+                    "UPDATE message_revisions SET judged=revision WHERE chat_id=%s AND message_id=%s",
+                    (incoming.chat_id, incoming.message_id),
+                )
             row = connection.execute(
-                "SELECT id FROM moderation_events WHERE chat_id=%s AND message_id=%s",
+                "SELECT id, content_version FROM moderation_events WHERE chat_id=%s AND message_id=%s",
                 (incoming.chat_id, incoming.message_id),
             ).fetchone()
             if row is None:
                 raise RuntimeError("Saved moderation event was not found")
-            return database_integer(row[0])
+            return (database_integer(row[0]), database_integer(row[1])) if stored else None
+
+    # --- revisions of a message ---------------------------------------------------------------------
+
+    def register_message_revision(
+        self, incoming: MessageInput, changed_at: datetime, *, edited: bool, update_id: int | None
+    ) -> int:
+        """Say that this text of a message has come in, before anything is asked about it.
+
+        Returns its number for ``MessageInput.revision``, or 0 if a later text is known already. Later
+        is by Telegram's own time; within one second an edit comes after the original, and among edits
+        the update number decides. Without that number the one that comes in last counts as later.
+
+        An event that still waits for a decision shows the new text from here on. So nobody decides
+        about the old one while the new one is being reviewed, or if that review never finishes.
+        """
+        chat_id, message_id = incoming.chat_id, incoming.message_id
+        at = changed_at.astimezone(timezone.utc).replace(microsecond=0)
+        content = hashlib.sha256(f"{incoming.media_type or ''}\0{incoming.text}".encode(errors="replace")).hexdigest()
+        now = datetime.now(timezone.utc).isoformat()
+        with self.write_transaction(chat_id) as connection:
+            row = connection.execute(
+                """
+                SELECT revision, content, changed_at, edited, update_id FROM message_revisions
+                WHERE chat_id=%s AND message_id=%s
+                """,
+                (chat_id, message_id),
+            ).fetchone()
+            if row is None:
+                _ = connection.execute(
+                    """
+                    INSERT INTO message_revisions(
+                        chat_id, message_id, revision, content, changed_at, edited, update_id, received_at
+                    ) VALUES (%s, %s, 1, %s, %s, %s, %s, %s)
+                    """,
+                    (chat_id, message_id, content, at.isoformat(), int(edited), update_id, now),
+                )
+                revision = 1
+            else:
+                known = (datetime.fromisoformat(str(_optional_timestamp(row[2]))), database_integer(row[3]))
+                known_update = None if row[4] is None else database_integer(row[4])
+                same = (at, int(edited)) == known
+                outdated = (at, int(edited)) < known or (
+                    same and update_id is not None and known_update is not None and update_id < known_update
+                )
+                revision = database_integer(row[0])
+                if content != str(row[1]):
+                    if outdated:
+                        return 0
+                    revision += 1
+                if not outdated:
+                    _ = connection.execute(
+                        """
+                        UPDATE message_revisions
+                        SET revision=%s, content=%s, changed_at=%s, edited=%s, update_id=%s, received_at=%s
+                        WHERE chat_id=%s AND message_id=%s
+                        """,
+                        (
+                            revision, content, at.isoformat(), int(edited),
+                            known_update if same and update_id is None else update_id, now, chat_id, message_id,
+                        ),
+                    )
+            normalized = normalize_message(incoming.text)
+            _ = connection.execute(
+                """
+                UPDATE moderation_events
+                SET raw_text=%s, normalized_text=%s, urls_json=%s, signals_json=%s, verdict_json=NULL,
+                    review_status=%s, content_version=content_version+1, decision_version=decision_version+1,
+                    review_message_id=NULL, review_claim=NULL, updated_at=%s
+                WHERE chat_id=%s AND message_id=%s AND action=%s AND review_status IN (%s, %s) AND raw_text<>%s
+                """,
+                (
+                    normalized.raw_text, normalized.normalized_text,
+                    self._json_value(json.dumps(normalized.urls, ensure_ascii=False)),
+                    self._json_value(json.dumps({"score": 0, "reasons": [_EDIT_UNJUDGED]}, ensure_ascii=False)),
+                    ReviewStatus.PENDING.value, now, chat_id, message_id,
+                    Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value, "resolving", normalized.raw_text,
+                ),
+            )
+        return revision
+
+    @staticmethod
+    def _is_latest(connection: DatabaseConnection, chat_id: int, message_id: int, revision: int | None) -> bool:
+        if revision is None:
+            return True
+        row = connection.execute(
+            "SELECT revision FROM message_revisions WHERE chat_id=%s AND message_id=%s", (chat_id, message_id)
+        ).fetchone()
+        return revision != 0 and (row is None or database_integer(row[0]) == revision)
+
+    def is_latest_revision(self, incoming: MessageInput) -> bool:
+        with closing(self._connect()) as connection:
+            return self._is_latest(connection, incoming.chat_id, incoming.message_id, incoming.revision)
+
+    def prune_message_revisions(self, cutoff_iso: str, batch_limit: int = 500) -> int:
+        """Forget them once no older update about the message can still be on its way."""
+        return self.execute_write(
+            """
+            DELETE FROM message_revisions WHERE (chat_id, message_id) IN (
+                SELECT chat_id, message_id FROM message_revisions WHERE received_at < %s LIMIT %s
+            )
+            """,
+            (cutoff_iso, batch_limit),
+        )
+
+    def edited_content(self, event_id: int, chat_id: int) -> EditedContent:
+        """What has become of the text that replaced the one somebody was deciding about."""
+        row = self.query_one(
+            """
+            SELECT e.action, e.review_status, r.revision, r.judged FROM moderation_events e
+            LEFT JOIN message_revisions r ON r.chat_id=e.chat_id AND r.message_id=e.message_id
+            WHERE e.id=%s AND e.chat_id=%s
+            """,
+            (event_id, chat_id),
+        )
+        if row is None or row["action"] == Action.NEEDS_REVIEW.value:
+            return "review" if row is None or row["revision"] == row["judged"] else "judging"
+        return "allowed" if row["review_status"] == ReviewStatus.NOT_REQUIRED.value else "decided"
 
     def moderation_event_version(self, event_id: int, chat_id: int) -> int | None:
         row = self.query_one(
@@ -1240,6 +1213,7 @@ class AuditRepository:
         now: str,
         *,
         review_message_id: int | None = None,
+        take_over: bool = False,
     ) -> ModerationReviewTarget | None:
         """Atomically reserve one pending moderation review for an administrator decision.
 
@@ -1247,24 +1221,30 @@ class AuditRepository:
         must already have that exact card bound; ``review_message_id IS NULL`` is strictly
         rejected so stale cards cannot claim a newly edited version before its card is bound.
         Omitting ``review_message_id`` is reserved for non-card internal/API callers.
+
+        ``take_over`` also claims a review that somebody else had claimed. Only for the holder of the
+        member's lock: every claim is made under it, so that other one was cut off or has lost its
+        turn. It can no longer finish, as only the latest ``claim`` does.
         """
+        claim = secrets.token_hex(8)
+        claimable = (ReviewStatus.PENDING.value, "resolving" if take_over else ReviewStatus.PENDING.value)
         with closing(self._connect()) as connection:
             _ = connection.execute("BEGIN IMMEDIATE")
             if review_message_id is not None:
                 cursor = connection.execute(
-                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s,review_claim=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status IN (%s, %s)
                       AND review_message_id=%s""",
                     (
-                        "resolving", now, event_id, chat_id,
-                        Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value, review_message_id,
+                        "resolving", now, claim, event_id, chat_id,
+                        Action.NEEDS_REVIEW.value, *claimable, review_message_id,
                     ),
                 )
             else:
                 cursor = connection.execute(
-                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status=%s""",
-                    ("resolving", now, event_id, chat_id, Action.NEEDS_REVIEW.value, ReviewStatus.PENDING.value),
+                    """UPDATE moderation_events SET review_status=%s,updated_at=%s,review_claim=%s
+                    WHERE id=%s AND chat_id=%s AND action=%s AND review_status IN (%s, %s)""",
+                    ("resolving", now, claim, event_id, chat_id, Action.NEEDS_REVIEW.value, *claimable),
                 )
             if cursor.rowcount != 1:
                 connection.rollback()
@@ -1282,6 +1262,7 @@ class AuditRepository:
             database_integer(row[0]),
             database_integer(row[1]),
             content_version=database_integer(row[2]),
+            claim=claim,
         )
 
     def complete_moderation_review(
@@ -1294,26 +1275,14 @@ class AuditRepository:
         now: str,
         *,
         expected_version: int | None = None,
+        claim: str | None = None,
     ) -> bool:
-        with closing(self._connect()) as connection:
-            if expected_version is not None:
-                cursor = connection.execute(
-                    """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
-                    reviewed_at=%s,updated_at=%s
-                    WHERE id=%s AND chat_id=%s AND review_status=%s AND content_version=%s""",
-                    (
-                        action.value, review_status.value, actor_user_id, now, now,
-                        event_id, chat_id, "resolving", expected_version,
-                    ),
-                )
-            else:
-                cursor = connection.execute(
-                    """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
-                    reviewed_at=%s,updated_at=%s WHERE id=%s AND chat_id=%s AND review_status=%s""",
-                    (action.value, review_status.value, actor_user_id, now, now, event_id, chat_id, "resolving"),
-                )
-            connection.commit()
-            return cursor.rowcount == 1
+        condition, parameters = self._own_claim(event_id, chat_id, expected_version, claim)
+        return self.execute_write(
+            """UPDATE moderation_events SET action=%s,review_status=%s,reviewed_by_user_id=%s,
+            reviewed_at=%s,updated_at=%s,review_claim=NULL,decision_version=decision_version+1""" + condition,
+            (action.value, review_status.value, actor_user_id, now, now, *parameters),
+        ) == 1
 
     def reopen_moderation_review(
         self,
@@ -1322,45 +1291,25 @@ class AuditRepository:
         now: str,
         *,
         expected_version: int | None = None,
+        claim: str | None = None,
     ) -> None:
-        with closing(self._connect()) as connection:
-            if expected_version is not None:
-                _ = connection.execute(
-                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                    WHERE id=%s AND chat_id=%s AND review_status=%s AND content_version=%s""",
-                    (ReviewStatus.PENDING.value, now, event_id, chat_id, "resolving", expected_version),
-                )
-            else:
-                _ = connection.execute(
-                    """UPDATE moderation_events SET review_status=%s,updated_at=%s
-                    WHERE id=%s AND chat_id=%s AND review_status=%s""",
-                    (ReviewStatus.PENDING.value, now, event_id, chat_id, "resolving"),
-                )
-            connection.commit()
+        condition, parameters = self._own_claim(event_id, chat_id, expected_version, claim)
+        _ = self.execute_write(
+            "UPDATE moderation_events SET review_status=%s,updated_at=%s,review_claim=NULL" + condition,
+            (ReviewStatus.PENDING.value, now, *parameters),
+        )
 
-    def query_all(self, sql: LiteralString, parameters: tuple[object, ...] | list[object] = ()) -> list[dict[str, object]]:
-        """Execute a read query and return portable mapping rows for the audit API."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(sql, parameters)
-            columns = cursor.columns
-            return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
-
-    def query_one(
-        self, sql: LiteralString, parameters: tuple[object, ...] | list[object] = ()
-    ) -> dict[str, object] | None:
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(sql, parameters)
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            columns = cursor.columns
-            return dict(zip(columns, row, strict=True))
-
-    def execute_write(self, sql: LiteralString, parameters: tuple[object, ...] | list[object] = ()) -> int:
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(sql, parameters)
-            connection.commit()
-            return int(cursor.rowcount)
+    @staticmethod
+    def _own_claim(
+        event_id: int, chat_id: int, version: int | None, claim: str | None
+    ) -> tuple[LiteralString, tuple[object, ...]]:
+        condition: LiteralString = " WHERE id=%s AND chat_id=%s AND review_status=%s"
+        parameters: tuple[object, ...] = (event_id, chat_id, "resolving")
+        if version is not None:
+            condition, parameters = condition + " AND content_version=%s", (*parameters, version)
+        if claim is not None:
+            condition, parameters = condition + " AND review_claim=%s", (*parameters, claim)
+        return condition, parameters
 
     def execute_all_or_nothing(
         self,
@@ -1526,9 +1475,15 @@ class AuditRepository:
         sent_at: str,
         now: str,
         edited_at: str | None = None,
+        revision: int | None = None,
     ) -> None:
-        """Store or idempotently update one active group message without resurrecting invalidated rows."""
-        with closing(self._connect()) as connection:
+        """Store or idempotently update one active group message without resurrecting invalidated rows.
+
+        Nothing is stored if that ``revision`` is no longer the latest one of the message.
+        """
+        with self.write_transaction(chat_id) as connection:
+            if not self._is_latest(connection, chat_id, message_id, revision):
+                return
             _ = connection.execute(
                 """
                 INSERT INTO group_messages(
@@ -1548,21 +1503,23 @@ class AuditRepository:
                     text, reply_to_message_id, sent_at, edited_at, now, now,
                 ),
             )
-            connection.commit()
 
     def invalidate_group_message(
-        self, chat_id: int, message_id: int, status: str, now: str
+        self, chat_id: int, message_id: int, status: str, now: str, *, revision: int | None = None
     ) -> bool:
         """Exclude a message from group context after confirmed ad review or bot deletion."""
         if status not in {"invalidated", "deleted"}:
             raise ValueError(f"Unsupported group message status: {status}")
-        updated = self.execute_write(
-            """
-            UPDATE group_messages SET status=%s, updated_at=%s
-            WHERE chat_id=%s AND message_id=%s
-            """,
-            (status, now, chat_id, message_id),
-        ) == 1
+        with self.write_transaction(chat_id) as connection:
+            if not self._is_latest(connection, chat_id, message_id, revision):
+                return False
+            updated = connection.execute(
+                """
+                UPDATE group_messages SET status=%s, updated_at=%s
+                WHERE chat_id=%s AND message_id=%s
+                """,
+                (status, now, chat_id, message_id),
+            ).rowcount == 1
         try:
             revoked = self.revoke_group_memories_by_source(
                 now=now, chat_id=chat_id, source_message_id=message_id
@@ -4150,16 +4107,83 @@ class AuditRepository:
             (chat_id, message_id, claimed_until),
         )
 
-    def is_user_blocked(self, user_id: int) -> bool:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT 1 FROM blocked_indicators WHERE indicator_type='telegram_user_id' AND indicator_value=%s",
-                (str(user_id),),
-            ).fetchone()
-        return row is not None
+    def outstanding_ban(self, event_id: int, chat_id: int) -> OutstandingBan:
+        """Whether the member was banned for this event, and nobody has completely restored them since."""
+        row = self.query_one(
+            """
+            SELECT ban_carried_out FROM moderation_events WHERE id=%s AND chat_id=%s AND (
+                ban_carried_out=%s OR EXISTS (
+                    SELECT 1 FROM blocked_indicators
+                    WHERE indicator_type='telegram_user_id' AND indicator_value=CAST(moderation_events.user_id AS TEXT)
+                )
+            )
+            """,
+            (event_id, chat_id, int(OutstandingBan.IN_DOUBT)),
+        )
+        return OutstandingBan.NONE if row is None else OutstandingBan(database_integer(row["ban_carried_out"]))
 
-    def block_user(self, user_id: int, reason: str, created_at: str) -> None:
-        with closing(self._connect()) as connection:
+    def begin_ban(self, event_id: int, chat_id: int) -> bool:
+        """Store that a ban for this event is about to be sent, so that a lost result is known as one.
+
+        False if an earlier one is in doubt already. ``block_user`` stores the success.
+        """
+        with self.write_transaction(chat_id) as connection:
+            announced = connection.execute(
+                "UPDATE moderation_events SET ban_carried_out=%s WHERE id=%s AND chat_id=%s AND ban_carried_out<>%s",
+                (int(OutstandingBan.IN_DOUBT), event_id, chat_id, int(OutstandingBan.IN_DOUBT)),
+            ).rowcount == 1
+            self._outdate_decisions(connection, event_id, chat_id)
+            return announced
+
+    @staticmethod
+    def _outdate_decisions(connection: DatabaseConnection, event_id: int, chat_id: int) -> None:
+        """The member is being banned: no page from before may decide about any event of theirs."""
+        _ = connection.execute(
+            """
+            UPDATE moderation_events SET decision_version=decision_version+1 WHERE chat_id=%s
+              AND user_id=(SELECT e.user_id FROM moderation_events e WHERE e.id=%s AND e.chat_id=%s)
+            """,
+            (chat_id, event_id, chat_id),
+        )
+
+    def cancel_ban(self, event_id: int, chat_id: int) -> None:
+        """Telegram refused the ban that ``begin_ban`` was the first to announce."""
+        _ = self.execute_write(
+            "UPDATE moderation_events SET ban_carried_out=%s WHERE id=%s AND chat_id=%s AND ban_carried_out=%s",
+            (int(OutstandingBan.NONE), event_id, chat_id, int(OutstandingBan.IN_DOUBT)),
+        )
+
+    def doubt_bans(self, chat_id: int, user_id: int) -> list[int]:
+        """Store that an unban is on its way, before it is sent; whatever interrupts it, no later step
+        may rely on the ban. Returns the events this changed, for ``trust_bans``."""
+        with self.write_transaction(chat_id) as connection:
+            rows = connection.execute(
+                """
+                UPDATE moderation_events SET ban_carried_out=%s, decision_version=decision_version+1
+                WHERE chat_id=%s AND user_id=%s AND ban_carried_out=%s RETURNING id
+                """,
+                (int(OutstandingBan.IN_DOUBT), chat_id, user_id, int(OutstandingBan.STANDS)),
+            ).fetchall()
+        return [database_integer(row[0]) for row in rows]
+
+    def trust_bans(self, chat_id: int, event_ids: list[int]) -> None:
+        """Telegram refused that unban, so those bans still stand."""
+        with self.write_transaction(chat_id) as connection:
+            for event_id in event_ids:
+                _ = connection.execute(
+                    """
+                    UPDATE moderation_events SET ban_carried_out=%s, decision_version=decision_version+1
+                    WHERE id=%s AND chat_id=%s AND ban_carried_out=%s
+                    """,
+                    (int(OutstandingBan.STANDS), event_id, chat_id, int(OutstandingBan.IN_DOUBT)),
+                )
+
+    def block_user(
+        self, user_id: int, reason: str, created_at: str, *, banned_for: tuple[int, int] | None = None
+    ) -> None:
+        """Put an account on the block list. ``banned_for`` is the audit event and the group that
+        Telegram has just banned it for: finishing that review later must not ban once more."""
+        with self.write_transaction(user_id if banned_for is None else banned_for[1]) as connection:
             _ = connection.execute(
                 """
                 INSERT INTO blocked_indicators(indicator_type, indicator_value, reason, created_at)
@@ -4168,7 +4192,11 @@ class AuditRepository:
                 """,
                 (str(user_id), reason, created_at),
             )
-            connection.commit()
+            if banned_for is not None:
+                _ = connection.execute(
+                    "UPDATE moderation_events SET ban_carried_out=1 WHERE id=%s AND chat_id=%s", banned_for
+                )
+                self._outdate_decisions(connection, *banned_for)
         try:
             revoked = self.revoke_group_memories_by_source(
                 now=created_at, source_author_id=user_id
@@ -4186,1635 +4214,13 @@ class AuditRepository:
                 exc_info=True,
             )
 
-    def unblock_user(self, user_id: int, chat_id: int | None = None) -> bool:
-        """Remove local ban and join-guard cooldown blocks after Telegram has unbanned the account."""
+    def is_user_blocked(self, user_id: int) -> bool:
         with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                "DELETE FROM blocked_indicators WHERE indicator_type='telegram_user_id' AND indicator_value=%s",
+            row = connection.execute(
+                "SELECT 1 FROM blocked_indicators WHERE indicator_type='telegram_user_id' AND indicator_value=%s",
                 (str(user_id),),
-            )
-            removed = cursor.rowcount == 1
-            if chat_id is not None:
-                departure = connection.execute(
-                    """UPDATE member_onboarding SET state=%s, verification_ban_until=NULL
-                       WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s)""",
-                    (
-                        OnboardingState.DECLINED.value, chat_id, user_id,
-                        OnboardingState.VERIFICATION_DEPARTURE_BANNED.value,
-                        OnboardingState.VERIFICATION_DEPARTURE_PENDING.value,  # its ban must not follow either
-                    ),
-                )
-                cooldown = connection.execute(
-                    """UPDATE join_request_events SET decision='cleared_by_admin'
-                       WHERE chat_id=%s AND user_id=%s AND decision='rejected'""",
-                    (chat_id, user_id),
-                )
-                removed = removed or departure.rowcount >= 1 or cooldown.rowcount >= 1
-            connection.commit()
-        return removed
-
-    def create_pending_verification(
-        self,
-        request: JoinRequestInput,
-        token_hash: str,
-        expires_at: str,
-        verification_flow: str = "join_request",
-        *,
-        restart_existing: bool = False,
-        revision: int | None = None,
-    ) -> bool:
-        """Create or refresh a first-stage verification without regressing a member.
-
-        Telegram retries a webhook whenever a handler returns a non-2xx response.  A
-        delayed retry of the original ``chat_join_request`` must therefore not move a
-        member from the in-group challenge (or a completed state) back to the first
-        stage. With ``revision`` only whoever still owns the decision about this
-        application (see ``application_revision``) may install its link.
-        """
-        now = request.requested_at.isoformat()
-        with self.write_transaction(request.chat_id) as connection:
-            if revision is not None and connection.execute(
-                "SELECT 1 FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at=%s AND revision=%s",
-                (*self._application_key(request), revision),
-            ).fetchone() is None:
-                return False
-            if connection.execute(
-                _REQUEST_SUPERSEDED, self._superseded_parameters(request)
-            ).fetchone() is not None:
-                return False
-            cursor = connection.execute(
-                """
-                INSERT INTO member_onboarding(
-                    chat_id, user_id, user_chat_id, username, invite_link, verification_flow, state,
-                    verification_token_hash, verification_expires_at, created_at, updated_at,
-                    verification_requested_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                    user_chat_id=excluded.user_chat_id, username=excluded.username,
-                    invite_link=excluded.invite_link, verification_flow=excluded.verification_flow,
-                    state=excluded.state,
-                    verification_token_hash=excluded.verification_token_hash,
-                    verification_expires_at=excluded.verification_expires_at,
-                    verification_attempts=0, verification_remaining_seconds=NULL,
-                    verification_session_at=CASE
-                        WHEN substr(member_onboarding.verification_admission, 1, 10)='approving:' THEN NULL
-                        ELSE member_onboarding.verification_session_at END,
-                    verification_admission=NULL, verification_blocked_state=NULL,
-                    verification_requested_at=excluded.verification_requested_at,
-                    verification_ban_until=NULL, updated_at=excluded.updated_at
-                WHERE (%s OR member_onboarding.state NOT IN (%s, %s, %s))
-                  AND member_onboarding.state<>%s
-                  AND (member_onboarding.state<>%s OR
-                       (member_onboarding.verification_ban_until IS NOT NULL AND member_onboarding.verification_ban_until<=%s))
-                  AND NOT (member_onboarding.state=%s AND %s)
-                """,
-                (
-                    request.chat_id, request.user_id, request.user_chat_id, request.username,
-                    request.invite_link, verification_flow, OnboardingState.VERIFICATION_PENDING.value,
-                    token_hash, expires_at, now, now,
-                    request.requested_at.astimezone(timezone.utc).isoformat(),
-                    restart_existing,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    OnboardingState.OBSERVING.value,
-                    OnboardingState.VERIFICATION_DEPARTURE_PENDING.value,
-                    OnboardingState.VERIFICATION_DEPARTURE_BANNED.value, now,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value, restart_existing,
-                ),
-            )
-            return cursor.rowcount == 1
-
-    @staticmethod
-    def _application_key(request: JoinRequestInput) -> tuple[int, int, str]:
-        return request.chat_id, request.user_id, request.requested_at.astimezone(timezone.utc).isoformat()
-
-    def application_revision(self, request: JoinRequestInput) -> int | None:
-        """Changes with every attempt to handle this application and every decision about it.
-
-        Its time cannot tell two attempts apart. Whoever sees another revision than their own has
-        been overtaken: the decision is somebody else's, and nothing may be done about it any more.
-        """
-        row = self.query_one(
-            "SELECT revision FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at=%s",
-            self._application_key(request),
-        )
-        return None if row is None else database_integer(row["revision"])
-
-    def close_refused_application(self, request: JoinRequestInput, now: str) -> bool:
-        """End the first stage of exactly this application: an earlier attempt may have sent a link."""
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL, updated_at=%s
-            WHERE chat_id=%s AND user_id=%s AND verification_requested_at=%s AND state=%s
-            """,
-            (
-                OnboardingState.DECLINED.value, now, *self._application_key(request),
-                OnboardingState.VERIFICATION_PENDING.value,
-            ),
-        ) == 1
-
-    def begin_rejoined_membership(self, evidence: JoinRequestInput | DirectJoinInput) -> str | None:
-        """End a verified membership from before a later application, although no departure was reported.
-
-        Only somebody outside can apply, so a member who is in the group after that has come back
-        and has to be verified again. The evidence is that application, if a lookup made after it
-        came in found the member inside, or the report of the join. Returns the admission this began, whose second stage is owed.
-        None if it is not a new membership, or if anything newer is known.
-        """
-        chat_id, user_id = evidence.chat_id, evidence.user_id
-        joined = isinstance(evidence, DirectJoinInput)
-        since = evidence.joined_at if isinstance(evidence, DirectJoinInput) else evidence.requested_at
-        since_at = since.astimezone(timezone.utc).isoformat()
-        admission = _joined_admission()
-        with self.write_transaction(chat_id) as connection:
-            if isinstance(evidence, JoinRequestInput) and connection.execute(
-                _REQUEST_SUPERSEDED, self._superseded_parameters(evidence)
-            ).fetchone() is not None:
-                return None
-            for newer in (
-                "SELECT 1 FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at>%s",
-                "SELECT 1 FROM member_departures WHERE chat_id=%s AND user_id=%s AND left_at>%s",
-            ):
-                if connection.execute(newer, (chat_id, user_id, since_at)).fetchone() is not None:
-                    return None
-            row = connection.execute(
-                "SELECT max(requested_at) FROM join_request_events WHERE chat_id=%s AND user_id=%s", (chat_id, user_id)
-            ).fetchone()
-            applied_at = None if row is None else _optional_timestamp(row[0])
-            if applied_at is None:
-                return None
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s,
-                    verification_left_hold=CASE
-                        WHEN state=%s THEN verification_left_hold
-                        WHEN verification_hold_replaced>0 THEN NULL
-                        WHEN verification_token_hash IS NOT NULL THEN verification_held_until
-                        WHEN verification_prior_mute=%s THEN %s END,
-                    verification_admission=%s, verification_session_at=%s, verification_requested_at=%s,
-                    verification_review_at=NULL, verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_attempts=0, verification_answer_index=NULL, verification_remaining_seconds=NULL,
-                    verification_message_id=NULL, verification_decided_at=NULL, verification_retry_at=NULL,
-                    verification_held_until=NULL, verification_blocked_state=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND verification_admission IS NULL
-                  AND (verification_requested_at IS NULL OR verification_requested_at<%s)
-                  AND ((state IN (%s, %s) AND COALESCE(verification_session_at, joined_at, created_at)<%s)
-                       -- Its departure was only reported after the application had come in.
-                       OR (%s=1 AND state=%s AND verification_decided_at IS NULL AND verification_token_hash IS NULL))
-                """,
-                (
-                    OnboardingState.DECLINED.value, OnboardingState.DECLINED.value,
-                    PRIOR_MUTE_UNKNOWN, FOREVER.isoformat(),
-                    admission, since_at, applied_at, datetime.now(timezone.utc).isoformat(),
-                    chat_id, user_id, applied_at,
-                    OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value, applied_at,
-                    int(not joined), OnboardingState.DECLINED.value,
-                ),
-            )
-            return admission if cursor.rowcount == 1 else None
-
-    def verification_in_progress(self, chat_id: int, user_id: int) -> bool:
-        """Whether entry verification still decides about the restriction of this member.
-
-        Asked, admitted and about to be asked, or settled without that being carried out yet.
-        """
-        return self.query_one(
-            """
-            SELECT 1 AS found FROM member_onboarding WHERE chat_id=%s AND user_id=%s AND (
-                state=%s OR verification_admission IS NOT NULL
-                OR (state IN (%s, %s) AND verification_token_hash IS NOT NULL)
-                OR (state=%s AND verification_decided_at IS NOT NULL))
-            """,
-            (
-                chat_id, user_id, OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value,
-                OnboardingState.DECLINED.value,
-            ),
-        ) is not None
-
-    @staticmethod
-    def _superseded_parameters(request: JoinRequestInput) -> tuple[object, ...]:
-        requested_at = request.requested_at.astimezone(timezone.utc).isoformat()
-        return (request.chat_id, request.user_id, requested_at) * 5
-
-    def join_request_superseded(self, request: JoinRequestInput) -> bool:
-        """Whether this request is older than what is already known about the member.
-
-        Telegram identifies requests by group and member only, so acting on an old one hits the
-        current one. Repetitions of the same request have the same time and are not older.
-        """
-        return self.query_one(_REQUEST_SUPERSEDED, self._superseded_parameters(request)) is not None
-
-    def last_applied_at(self, chat_id: int, user_id: int) -> datetime | None:
-        row = self.query_one(
-            "SELECT max(requested_at) AS last FROM join_request_events WHERE chat_id=%s AND user_id=%s",
-            (chat_id, user_id),
-        )
-        last = None if row is None else _optional_timestamp(row["last"])
-        return None if last is None else datetime.fromisoformat(last)
-
-    def application_is_current(self, chat_id: int, user_id: int) -> bool:
-        """Whether nothing newer is known than the application that this member's first stage is about."""
-        return self.query_one(
-            "SELECT 1 AS found FROM member_onboarding WHERE chat_id=%s AND user_id=%s AND " + _APPLICATION_CURRENT,
-            (chat_id, user_id),
-        ) is not None
-
-    def leave_application_unresolved(self, request: JoinRequestInput, revision: int | None, now: str) -> bool:
-        """Remember an accepted application that could not get its link yet, unless somebody else has it."""
-        return self.execute_write(
-            """
-            UPDATE join_request_events SET decision='verification', reason=%s, updated_at=%s, revision=revision+1
-            WHERE chat_id=%s AND user_id=%s AND requested_at=%s AND revision=COALESCE(%s, revision)
-            """,
-            (_MEMBERSHIP_UNKNOWN, now, *self._application_key(request), revision),
-        ) == 1
-
-    def unresolved_applications(
-        self, before: str, chat_ids: frozenset[int]
-    ) -> list[tuple[JoinRequestInput, int]]:
-        """Those applications as they came in, each with its revision."""
-        if not chat_ids:
-            return []
-        condition, chats = _in_chats(chat_ids)
-        unresolved: list[tuple[JoinRequestInput, int]] = []
-        for row in self.query_all(
-            """
-            SELECT chat_id, user_id, requested_at, display_name, username, invite_link,
-                   user_chat_id, group_title, revision
-            FROM join_request_events WHERE reason=%s AND updated_at<=%s
-            """ + condition + " ORDER BY updated_at LIMIT 50",
-            (_MEMBERSHIP_UNKNOWN, before, *chats),
-        ):
-            user_id = database_integer(row["user_id"])
-            if row["user_chat_id"] is None:
-                # Stored before that was kept. A private chat has the ID of its user; the chat of an
-                # earlier application is not used, it says nothing about this one.
-                logger.info("repository.application_without_contact chat_id=%s user_id=%s", row["chat_id"], user_id)
-            unresolved.append((JoinRequestInput(
-                chat_id=database_integer(row["chat_id"]), user_id=user_id,
-                user_chat_id=user_id if row["user_chat_id"] is None else database_integer(row["user_chat_id"]),
-                group_title=_optional_text(row["group_title"]),
-                username=_optional_text(row["username"]), display_name=_optional_text(row["display_name"]),
-                invite_link=_optional_text(row["invite_link"]),
-                requested_at=datetime.fromisoformat(str(_optional_timestamp(row["requested_at"]))),
-            ), database_integer(row["revision"])))
-        return unresolved
-
-    def claim_unresolved_application(self, request: JoinRequestInput, revision: int, now: str) -> int | None:
-        """Take on one attempt; returns the revision that is ours until somebody else decides."""
-        claimed = self.execute_write(
-            """
-            UPDATE join_request_events SET updated_at=%s, revision=revision+1
-            WHERE chat_id=%s AND user_id=%s AND requested_at=%s AND reason=%s AND revision=%s
-            """,
-            (now, *self._application_key(request), _MEMBERSHIP_UNKNOWN, revision),
-        )
-        return revision + 1 if claimed == 1 else None
-
-    def finish_unresolved_application(
-        self, request: JoinRequestInput, revision: int, outcome: str, now: str
-    ) -> bool:
-        """Store the result of that attempt, unless another one has decided meanwhile."""
-        return self.execute_write(
-            """
-            UPDATE join_request_events SET reason=%s, updated_at=%s, revision=revision+1
-            WHERE chat_id=%s AND user_id=%s AND requested_at=%s AND reason=%s AND revision=%s
-            """,
-            (outcome, now, *self._application_key(request), _MEMBERSHIP_UNKNOWN, revision),
-        ) == 1
-
-    def applied_after(self, chat_id: int, user_id: int, joined_at: datetime) -> bool:
-        """Whether the member asked to join after this join, so was outside again by then."""
-        return self.query_one(
-            "SELECT 1 AS found FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at>%s",
-            (chat_id, user_id, joined_at.astimezone(timezone.utc).isoformat()),
-        ) is not None
-
-    def record_join_request_event(
-        self,
-        *,
-        chat_id: int,
-        user_id: int,
-        requested_at: str,
-        display_name: str | None,
-        username: str | None,
-        invite_link: str | None,
-        now: str,
-        user_chat_id: int | None = None,
-        group_title: str | None = None,
-    ) -> None:
-        with closing(self._connect()) as connection:
-            _ = connection.execute(
-                """
-                INSERT INTO join_request_events(
-                    chat_id,user_id,requested_at,display_name,username,invite_link,
-                    decision,updated_at,user_chat_id,group_title,revision
-                ) VALUES (%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,1)
-                ON CONFLICT(chat_id,user_id,requested_at) DO UPDATE SET
-                    display_name=excluded.display_name,username=excluded.username,
-                    invite_link=excluded.invite_link,updated_at=excluded.updated_at,
-                    user_chat_id=COALESCE(excluded.user_chat_id, join_request_events.user_chat_id),
-                    group_title=COALESCE(excluded.group_title, join_request_events.group_title),
-                    revision=join_request_events.revision+1
-                """,
-                (
-                    chat_id, user_id, requested_at, display_name, username, invite_link, now,
-                    user_chat_id, group_title,
-                ),
-            )
-            connection.commit()
-
-    def latest_join_request_display_name(self, chat_id: int, user_id: int) -> str | None:
-        row = self.query_one(
-            """
-            SELECT display_name FROM join_request_events
-            WHERE chat_id=%s AND user_id=%s AND display_name IS NOT NULL
-            ORDER BY requested_at DESC LIMIT 1
-            """,
-            (chat_id, user_id),
-        )
-        return str(row["display_name"]) if row else None
-
-    def recent_join_request_names(self, chat_id: int, since: str, until: str) -> list[str]:
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT user_id, COALESCE(display_name,'') FROM join_request_events
-                WHERE chat_id=%s AND requested_at >= %s AND requested_at <= %s
-                ORDER BY requested_at ASC
-                """,
-                (chat_id, since, until),
-            ).fetchall()
-        latest_by_user: dict[str, str] = {}
-        for row in rows:
-            latest_by_user[str(row[0])] = str(row[1])
-        return list(latest_by_user.values())
-
-    def has_recent_rejected_join_request(
-        self, chat_id: int, user_id: int, since: str
-    ) -> bool:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT 1 FROM join_request_events
-                WHERE chat_id=%s AND user_id=%s AND requested_at >= %s
-                  AND decision='rejected'
-                  AND COALESCE(reason, '') NOT IN ('stale_request', 'repeat_cooldown')
-                LIMIT 1
-                """,
-                (chat_id, user_id, since),
             ).fetchone()
         return row is not None
-
-    def mark_join_request_event(
-        self,
-        chat_id: int,
-        user_id: int,
-        requested_at: str,
-        decision: str,
-        reason: str,
-        now: str,
-    ) -> int | None:
-        """Store the decision about an application; whoever stores last owns it, by this revision."""
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                UPDATE join_request_events SET decision=%s,reason=%s,updated_at=%s,revision=revision+1
-                WHERE chat_id=%s AND user_id=%s AND requested_at=%s
-                RETURNING revision
-                """,
-                (decision, reason, now, chat_id, user_id, requested_at),
-            ).fetchone()
-            connection.commit()
-        return None if row is None else database_integer(row[0])
-
-    def join_guard_state(self, chat_id: int) -> tuple[str, str | None, str | None, str | None]:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT mode,defense_until,last_attack_at,last_notice_at
-                FROM join_guard_state WHERE chat_id=%s
-                """,
-                (chat_id,),
-            ).fetchone()
-        if row is None:
-            return "normal", None, None, None
-        return str(row[0]), _optional_timestamp(row[1]), _optional_timestamp(row[2]), _optional_timestamp(row[3])
-
-    def save_join_guard_state(
-        self,
-        chat_id: int,
-        mode: str,
-        defense_until: str | None,
-        last_attack_at: str | None,
-        now: str,
-    ) -> None:
-        with closing(self._connect()) as connection:
-            _ = connection.execute(
-                """
-                INSERT INTO join_guard_state(
-                    chat_id,mode,defense_until,last_attack_at,updated_at
-                ) VALUES (%s,%s,%s,%s,%s)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    mode=excluded.mode,defense_until=excluded.defense_until,
-                    last_attack_at=excluded.last_attack_at,updated_at=excluded.updated_at
-                """,
-                (chat_id, mode, defense_until, last_attack_at, now),
-            )
-            connection.commit()
-
-    def claim_join_guard_notice(self, chat_id: int, now: str, due_before: str) -> bool:
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE join_guard_state SET last_notice_at=%s,updated_at=%s
-                WHERE chat_id=%s AND (last_notice_at IS NULL OR last_notice_at <= %s)
-                """,
-                (now, now, chat_id, due_before),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def delete_expired_application(self, chat_id: int, user_id: int, token_hash: str | None) -> bool:
-        """Remove a claimed application after its decline, unless a newer one has replaced it."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                DELETE FROM member_onboarding
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                  AND COALESCE(verification_token_hash, '')=COALESCE(%s, '')
-                """,
-                (chat_id, user_id, OnboardingState.DECLINED.value, token_hash),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def mark_member_departed(self, chat_id: int, user_id: int, now: str, *, kicked: bool = False) -> bool:
-        """Retire completed verification state after a member leaves or is removed.
-
-        A later join request must start from the first verification stage again. Banned
-        users are deliberately untouched so leaving cannot clear a moderation ban.
-
-        A passed challenge whose restriction was not lifted yet is over as well: nothing may be
-        lifted for it any more, and the restriction left behind is remembered as ours. ``now`` is
-        when the member left; a late report does not end a membership verified since. A removal
-        (``kicked``) also ended every restriction, so nothing of ours is left behind.
-        """
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s,
-                    verification_left_hold=CASE
-                        WHEN %s=1 OR verification_hold_replaced>0 THEN NULL
-                        WHEN verification_token_hash IS NOT NULL THEN verification_held_until
-                        WHEN verification_prior_mute=%s THEN %s END,
-                    verification_review_at=NULL,
-                    verification_admission=CASE WHEN """ + _CAME_BACK + """ THEN %s END,
-                    verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_attempts=0, verification_answer_index=NULL, verification_remaining_seconds=NULL,
-                    verification_message_id=NULL, verification_decided_at=NULL, verification_retry_at=NULL,
-                    verification_held_until=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s)
-                """ + _DEPARTURE_IS_CURRENT,
-                (
-                    OnboardingState.DECLINED.value,
-                    int(kicked), PRIOR_MUTE_UNKNOWN, FOREVER.isoformat(),
-                    now, _joined_admission(),
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    OnboardingState.OBSERVING.value,
-                    now,
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def member_joined_after(self, chat_id: int, user_id: int, departed_at: str) -> datetime | None:
-        """When the member came back, if the report of their departure was overtaken by that.
-
-        Including the same second: Telegram sends no finer time, so the caller has to look.
-        """
-        row = self.query_one(
-            "SELECT joined_at FROM member_joins WHERE chat_id=%s AND user_id=%s AND joined_at >= %s",
-            (chat_id, user_id, departed_at),
-        )
-        joined_at = None if row is None else _optional_timestamp(row["joined_at"])
-        return None if joined_at is None else datetime.fromisoformat(joined_at)
-
-    def departure_blocks_join(self, chat_id: int, user_id: int, now: str) -> bool:
-        row = self.query_one(
-            """SELECT 1 FROM member_onboarding WHERE chat_id=%s AND user_id=%s
-               AND (state=%s OR (state=%s AND (verification_ban_until IS NULL OR verification_ban_until>%s)))""",
-            (chat_id, user_id, OnboardingState.VERIFICATION_DEPARTURE_PENDING.value,
-             OnboardingState.VERIFICATION_DEPARTURE_BANNED.value, now),
-        )
-        return row is not None
-
-    def claim_verification_departure(
-        self, chat_id: int, user_id: int, now: str, *, retry_before: str | None = None,
-        kicked: bool = False, departed_at: str | None = None,
-    ) -> bool:
-        """Own departure handling before external actions; preserve attempts and budget.
-
-        Answer/admin/expiry transactions serialize with this conditional UPDATE.
-        A pending departure is a durable retry job; updated_at is its lease timestamp.
-        Kicks only retire a still-pending card, never take over another ban action.
-        """
-        target = OnboardingState.DECLINED if kicked else OnboardingState.VERIFICATION_DEPARTURE_PENDING
-        source = OnboardingState.VERIFICATION_DEPARTURE_PENDING if retry_before is not None else OnboardingState.SECONDARY_VERIFICATION_PENDING
-        due_at = (datetime.fromisoformat(now) + timedelta(seconds=60)).isoformat()
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """UPDATE member_onboarding SET state=%s, verification_token_hash=NULL,
-                       verification_admission=CASE WHEN %s=1 AND """ + _CAME_BACK + """ THEN %s END,
-                       verification_decided_at=NULL, updated_at=%s
-                   WHERE chat_id=%s AND user_id=%s AND state=%s AND updated_at<=%s""" + _DEPARTURE_IS_CURRENT,
-                (target.value, int(kicked), departed_at or now, _joined_admission(),
-                 now, chat_id, user_id, source.value, retry_before or now, departed_at or now),
-            )
-            if cursor.rowcount != 1:
-                connection.rollback()
-                return False
-            # Include the active card and any abandoned rotations/placeholders,
-            # scoped to this member rather than guessing from a group's queue.
-            _ = connection.execute(
-                """INSERT INTO scheduled_message_deletions(chat_id, message_id, due_at, verification_user_id)
-                   SELECT chat_id, verification_message_id, %s, user_id FROM member_onboarding
-                   WHERE chat_id=%s AND user_id=%s AND verification_message_id IS NOT NULL
-                   ON CONFLICT(chat_id, message_id) DO UPDATE SET due_at=excluded.due_at,
-                       verification_user_id=excluded.verification_user_id""",
-                (due_at, chat_id, user_id),
-            )
-            _ = connection.execute(
-                """UPDATE scheduled_message_deletions SET due_at=%s
-                   WHERE chat_id=%s AND verification_user_id=%s""", (due_at, chat_id, user_id),
-            )
-            connection.commit()
-        return True
-
-    def pending_verification_departures(
-        self, retry_before: str, chat_ids: frozenset[int] | None = None
-    ) -> list[tuple[int, int]]:
-        if chat_ids is not None and not chat_ids:
-            return []
-        condition, chats = _in_chats(chat_ids)
-        rows = self.query_all(
-            """SELECT chat_id, user_id FROM member_onboarding WHERE state=%s AND updated_at<=%s"""
-            + condition + " ORDER BY updated_at LIMIT 100",
-            (OnboardingState.VERIFICATION_DEPARTURE_PENDING.value, retry_before, *chats),
-        )
-        return [(database_integer(row["chat_id"]), database_integer(row["user_id"])) for row in rows]
-
-    def finish_verification_departure(
-        self, chat_id: int, user_id: int, claimed_at: str, now: str, ban_until: str | None,
-    ) -> bool:
-        return self.execute_write(
-            """UPDATE member_onboarding SET state=%s, verification_ban_until=%s,
-                   verification_expires_at=NULL, verification_remaining_seconds=NULL, updated_at=%s
-               WHERE chat_id=%s AND user_id=%s AND state=%s AND updated_at=%s""",
-            (OnboardingState.VERIFICATION_DEPARTURE_BANNED.value, ban_until, now, chat_id, user_id,
-             OnboardingState.VERIFICATION_DEPARTURE_PENDING.value, claimed_at),
-        ) == 1
-
-    def onboarding_state(self, chat_id: int, user_id: int) -> OnboardingState | None:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT state FROM member_onboarding WHERE chat_id=%s AND user_id=%s",
-                (chat_id, user_id),
-            ).fetchone()
-        return OnboardingState(str(row[0])) if row else None
-
-    def onboarding_username(self, chat_id: int, user_id: int) -> str | None:
-        """Return the most recently observed public username for a member, if any."""
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT username FROM member_onboarding WHERE chat_id=%s AND user_id=%s",
-                (chat_id, user_id),
-            ).fetchone()
-        return str(row[0]) if row and row[0] else None
-
-    def mark_join_request_manually_approved(
-        self, chat_id: int, user_id: int, now: str, *,
-        token_hash: str | None = None, last_left_at: datetime | None = None,
-        last_applied_at: datetime | None = None,
-    ) -> str | None:
-        """Close the first-stage timer when a Telegram administrator approves a request.
-
-        Returns the admission that this began, whose second stage is owed now.
-
-        Telegram does not send a distinct "approved by another admin" update to the Bot.
-        Seeing the member join while their join request is still pending is therefore the
-        authoritative signal that the first stage was manually approved.
-
-        Refused if the member applied or left after ``now``, the time of the join. With ``token_hash``
-        the membership was looked up instead: refused unless that very application is still open, and
-        ``last_applied_at`` and ``last_left_at`` are still the last ones, so nothing has happened
-        since the lookup.
-        """
-        looked_up = token_hash is not None
-        admission = _joined_admission()
-        with self.write_transaction(chat_id) as connection:
-            if connection.execute(
-                "SELECT 1 FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at>%s",
-                (chat_id, user_id, (last_applied_at or LONG_AGO).isoformat() if looked_up else now),
-            ).fetchone() is not None:
-                return None
-            if connection.execute(
-                "SELECT 1 FROM member_departures WHERE chat_id=%s AND user_id=%s AND left_at>%s",
-                (chat_id, user_id, (last_left_at or LONG_AGO).isoformat() if looked_up else now),
-            ).fetchone() is not None:
-                return None
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_admission=%s, verification_session_at=%s,
-                    joined_at=%s, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s AND verification_flow=%s
-                  AND COALESCE(verification_token_hash, '')=COALESCE(%s, verification_token_hash, '')
-                """,
-                (
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    admission,
-                    _whole_second(now),
-                    now,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    "join_request",
-                    token_hash,
-                ),
-            )
-            return admission if cursor.rowcount == 1 else None
-
-    def pending_direct_join_verifications(self) -> list[tuple[int, int, str | None]]:
-        """Return legacy click-to-pass direct joins so startup can replace their challenge."""
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT chat_id, user_id, username FROM member_onboarding
-                WHERE verification_flow=%s AND state=%s
-                """,
-                ("direct_join", OnboardingState.VERIFICATION_PENDING.value),
-            ).fetchall()
-        return [(database_integer(row[0]), database_integer(row[1]), _optional_text(row[2])) for row in rows]
-
-    def undelivered_group_challenges(
-        self, retry_before: str, delivery_deadline: str
-    ) -> list[tuple[int, int, str | None, str]]:
-        """Return second-stage challenges whose delivery attempt was abandoned.
-
-        A Telegram API rejection can happen after the state is persisted but before
-        a group message ID is stored. Startup retries these records with a fresh,
-        bounded challenge instead of leaving the member restricted without a prompt.
-        The cutoff prevents recovery from racing an in-flight Telegram send. Rows
-        whose original deadline is at or before ``delivery_deadline`` are left to the
-        expiry worker instead of being retried forever.
-        """
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT chat_id, user_id, username, verification_flow
-                FROM member_onboarding
-                WHERE state=%s AND verification_message_id IS NULL
-                  AND updated_at <= %s AND verification_expires_at > %s
-                """,
-                (
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    retry_before,
-                    delivery_deadline,
-                ),
-            ).fetchall()
-        return [(database_integer(row[0]), database_integer(row[1]), _optional_text(row[2]), str(row[3])) for row in rows]
-
-    def group_challenge_snapshot(self, chat_id: int, user_id: int) -> GroupChallengeSnapshot | None:
-        row = self.query_one(
-            """SELECT state, verification_token_hash, verification_expires_at,
-                      verification_attempts, verification_message_id, verification_remaining_seconds,
-                      verification_held_until, verification_hold_confirmed, verification_hold_replaced,
-                      verification_prior_mute, verification_left_hold, verification_blocked_state
-               FROM member_onboarding WHERE chat_id=%s AND user_id=%s""",
-            (chat_id, user_id),
-        )
-        if row is None:
-            return None
-        return GroupChallengeSnapshot(
-            OnboardingState(str(row["state"])),
-            _optional_text(row["verification_token_hash"]),
-            _optional_timestamp(row["verification_expires_at"]),
-            database_integer(row["verification_attempts"]),
-            database_integer(row["verification_message_id"]) if row["verification_message_id"] is not None else None,
-            database_integer(row["verification_remaining_seconds"]) if row["verification_remaining_seconds"] is not None else None,
-            _optional_timestamp(row["verification_held_until"]),
-            # A question is only ever sent, and answered, under a restriction.
-            bool(row["verification_hold_confirmed"]) or row["verification_message_id"] is not None
-            or database_integer(row["verification_attempts"]) > 0,
-            bool(row["verification_hold_replaced"]),
-            _optional_text(row["verification_prior_mute"]),
-            _optional_timestamp(row["verification_left_hold"]),
-            database_integer(row["verification_hold_replaced"]),
-            _optional_text(row["verification_blocked_state"]),
-        )
-
-    def record_verification_hold(
-        self, chat_id: int, user_id: int, token_hash: str, held_until: str | None, held_at: str | None = None,
-        *, prior_mute: str | None = None, changes: int | None = None,
-    ) -> bool:
-        """Remember the end of the restriction this challenge is about to set, to recognise it later.
-
-        ``prior_mute`` is what it replaces, as looked up at ``held_at``: later changes were not seen.
-        False if the challenge is over, or if more than ``changes`` changes were reported since.
-        """
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET verification_held_until=%s, verification_held_at=%s, verification_prior_mute=%s,
-                verification_hold_confirmed=0, verification_hold_replaced=0
-            WHERE chat_id=%s AND user_id=%s AND verification_token_hash=%s AND state=%s
-              AND verification_hold_replaced=COALESCE(%s, verification_hold_replaced)
-            """,
-            (
-                held_until, held_at, prior_mute, chat_id, user_id, token_hash,
-                OnboardingState.SECONDARY_VERIFICATION_PENDING.value, changes,
-            ),
-        ) == 1
-
-    def forget_refused_hold(self, chat_id: int, user_id: int, token_hash: str) -> None:
-        """Telegram did not set it, so a permanent restriction found later is somebody else's."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding SET verification_held_until=NULL
-            WHERE chat_id=%s AND user_id=%s AND verification_token_hash=%s
-            """,
-            (chat_id, user_id, token_hash),
-        )
-
-    def remember_left_hold(self, chat_id: int, user_id: int) -> None:
-        """The member was removed while our restriction was on its way; it may outlive that."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding SET verification_left_hold=verification_held_until
-            WHERE chat_id=%s AND user_id=%s AND state=%s AND verification_token_hash IS NULL
-            """,
-            (chat_id, user_id, OnboardingState.DECLINED.value),
-        )
-
-    def mark_verification_hold_replaced(self, chat_id: int, user_id: int, changed_at: datetime) -> bool:
-        """Somebody other than the Bot changed the restriction of an unfinished verification.
-
-        Or the one that a member who left before the release still carries, or that waits for an
-        administrator: then this is their answer. Counts from the start of the membership, because
-        the restriction is only stored after a lookup that may not have seen the change yet.
-        """
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET verification_hold_replaced=verification_hold_replaced+1, verification_left_hold=NULL,
-                verification_review_at=NULL
-            WHERE chat_id=%s AND user_id=%s
-              AND COALESCE(verification_held_at, verification_session_at) <= %s
-              AND (state=%s OR verification_token_hash IS NOT NULL OR verification_left_hold IS NOT NULL
-                   OR verification_prior_mute=%s)
-            """,
-            # Telegram sends whole seconds. A change older than the restriction is not about it.
-            (
-                chat_id, user_id, (changed_at.astimezone(timezone.utc) + timedelta(seconds=1)).isoformat(),
-                OnboardingState.SECONDARY_VERIFICATION_PENDING.value, PRIOR_MUTE_UNKNOWN,
-            ),
-        ) == 1
-
-    def forget_left_hold(self, chat_id: int, user_id: int) -> None:
-        """It was lifted after all: the member left while that request was on its way."""
-        _ = self.execute_write(
-            "UPDATE member_onboarding SET verification_left_hold=NULL WHERE chat_id=%s AND user_id=%s",
-            (chat_id, user_id),
-        )
-
-    def confirm_verification_hold(self, chat_id: int, user_id: int, token_hash: str) -> None:
-        """Telegram accepted the restriction recorded last."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding SET verification_hold_confirmed=1, verification_left_hold=NULL
-            WHERE chat_id=%s AND user_id=%s AND verification_token_hash=%s
-            """,
-            (chat_id, user_id, token_hash),
-        )
-
-    def create_group_challenge(
-        self,
-        *,
-        chat_id: int,
-        user_id: int,
-        username: str | None,
-        token_hash: str,
-        answer_index: int,
-        expires_at: str,
-        now: str,
-        verification_flow: str,
-        only_if_undelivered: bool = False,
-        retry_before: str | None = None,
-        joined_at: datetime | None = None,
-        admission: str | None = None,
-        reported_join: bool = False,
-    ) -> bool:
-        """Persist a one-time post-join challenge; correct option is never exposed in callback data.
-
-        ``joined_at`` is when the membership it is about began, by default just now.
-        ``admission`` finishes exactly that one: not if another handler already did, the member left,
-        or applied again. After a ``reported_join`` nothing is asked of a member who left or applied
-        since then.
-        """
-        # Telegram sends whole seconds, so leaving right after our own clock's time must not look earlier.
-        session_at = (joined_at or datetime.fromisoformat(now).replace(microsecond=0)).astimezone(timezone.utc)
-        if only_if_undelivered:
-            with closing(self._connect()) as connection:
-                row = connection.execute(
-                    """SELECT verification_expires_at, verification_remaining_seconds,
-                              verification_attempts, updated_at
-                       FROM member_onboarding WHERE chat_id=%s AND user_id=%s""",
-                    (chat_id, user_id),
-                ).fetchone()
-                if row is None:
-                    return False
-                remaining = database_integer(row[1]) if row[1] is not None else None
-                if remaining is None and database_integer(row[2]) > 0:
-                    # Recovery after a crash (or an older release) has no saved
-                    # pause yet. Freeze at the last persisted delivery/edit
-                    # attempt, never at a caller-supplied future deadline.
-                    remaining = self._remaining_answer_seconds(row[0], row[3])
-                cursor = connection.execute(
-                    """UPDATE member_onboarding
-                    SET verification_token_hash=%s,
-                        verification_answer_index=%s, updated_at=%s, verification_remaining_seconds=%s
-                    WHERE chat_id=%s AND user_id=%s AND state=%s
-                      AND verification_message_id IS NULL AND updated_at <= %s AND updated_at=%s""",
-                    # The original deadline is kept so repeated delivery failures
-                    # eventually expire; delivery itself starts the answer timer.
-                    (
-                        token_hash, answer_index, now, remaining, chat_id, user_id,
-                        OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                        retry_before, row[3],
-                    ),
-                )
-                connection.commit()
-            return cursor.rowcount == 1
-        with self.write_transaction(chat_id) as connection:
-            if admission is not None and connection.execute(
-                "SELECT 1 FROM member_onboarding WHERE chat_id=%s AND user_id=%s AND verification_admission=%s",
-                (chat_id, user_id, admission),
-            ).fetchone() is None:
-                return False
-            if reported_join and connection.execute(
-                """
-                SELECT 1 FROM member_departures WHERE chat_id=%s AND user_id=%s
-                  AND (left_at>%s OR (left_at=%s AND rejoined=0))
-                """,
-                (chat_id, user_id, session_at.isoformat(), session_at.isoformat()),
-            ).fetchone() is not None:
-                return False
-            if reported_join and connection.execute(
-                "SELECT 1 FROM join_request_events WHERE chat_id=%s AND user_id=%s AND requested_at>%s",
-                (chat_id, user_id, session_at.isoformat()),
-            ).fetchone() is not None:
-                return False
-            cursor = connection.execute(
-                """
-                INSERT INTO member_onboarding(
-                    chat_id, user_id, user_chat_id, username, verification_flow, state,
-                    verification_token_hash, verification_expires_at, verification_attempts,
-                    verification_answer_index, created_at, updated_at, verification_session_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s)
-                ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                    verification_session_at=excluded.verification_session_at,
-                    verification_review_at=NULL, verification_review_attempts=0,
-                    verification_admission=NULL, verification_blocked_state=NULL,
-                    username=excluded.username, verification_flow=excluded.verification_flow,
-                    state=excluded.state, verification_token_hash=excluded.verification_token_hash,
-                    verification_expires_at=excluded.verification_expires_at,
-                    verification_attempts=0,
-                    verification_remaining_seconds=NULL,
-                    verification_ban_until=NULL,
-                    verification_answer_index=excluded.verification_answer_index,
-                    verification_message_id=NULL,
-                    verification_decided_at=NULL,
-                    verification_held_until=NULL,
-                    verification_hold_confirmed=0,
-                    verification_held_at=NULL,
-                    verification_hold_replaced=0,
-                    verification_retry_at=NULL,
-                    updated_at=excluded.updated_at
-                WHERE member_onboarding.state NOT IN (%s, %s)
-                  AND (member_onboarding.state<>%s OR
-                       (member_onboarding.verification_ban_until IS NOT NULL AND member_onboarding.verification_ban_until<=%s))
-                  AND COALESCE(member_onboarding.verification_admission, '')
-                      =COALESCE(%s, member_onboarding.verification_admission, '')
-                """,
-                (
-                    chat_id,
-                    user_id,
-                    chat_id,
-                    username,
-                    verification_flow,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    token_hash,
-                    expires_at,
-                    answer_index,
-                    now,
-                    now,
-                    session_at.isoformat(),
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    OnboardingState.VERIFICATION_DEPARTURE_PENDING.value,
-                    OnboardingState.VERIFICATION_DEPARTURE_BANNED.value,
-                    now,
-                    admission,
-                ),
-            )
-            return cursor.rowcount == 1
-
-    def owed_admission(self, chat_id: int, user_id: int) -> str | None:
-        """The admission of this member whose second-stage question was never started, if any."""
-        row = self.query_one(
-            "SELECT verification_admission FROM member_onboarding WHERE chat_id=%s AND user_id=%s",
-            (chat_id, user_id),
-        )
-        return None if row is None else _optional_text(row["verification_admission"])
-
-    def challenge_owed(self, chat_id: int, user_id: int) -> bool:
-        """Whether the member was admitted but the second-stage question was never started."""
-        return self.owed_admission(chat_id, user_id) is not None
-
-    def owed_challenges(self, before: str, chat_ids: frozenset[int]) -> list[OwedChallenge]:
-        """Admissions cut off before the second stage began, for example by a restart."""
-        if not chat_ids:
-            return []
-        condition, chats = _in_chats(chat_ids)
-        owed: list[OwedChallenge] = []
-        for row in self.query_all(
-            """
-            SELECT chat_id, user_id, username, verification_flow, verification_admission,
-                   verification_session_at, updated_at,
-                   (SELECT j.joined_at FROM member_joins j WHERE j.chat_id=member_onboarding.chat_id
-                      AND j.user_id=member_onboarding.user_id) AS last_join
-            FROM member_onboarding WHERE verification_admission IS NOT NULL AND updated_at <= %s
-            """ + condition + " ORDER BY updated_at LIMIT 50",
-            (before, *chats),
-        ):
-            starts = [
-                datetime.fromisoformat(value) for value in (
-                    _optional_timestamp(row["verification_session_at"]), _optional_timestamp(row["last_join"])
-                ) if value is not None
-            ]
-            owed.append(OwedChallenge(
-                database_integer(row["chat_id"]), database_integer(row["user_id"]),
-                _optional_text(row["username"]), str(row["verification_flow"]),
-                str(row["verification_admission"]), max(starts, default=None),
-                str(_optional_timestamp(row["updated_at"])),
-            ))
-        return owed
-
-    def claim_owed_challenge(self, owed: OwedChallenge, now: str) -> bool:
-        """Take on one attempt; the next one waits as long as before this one."""
-        return self.execute_write(
-            """
-            UPDATE member_onboarding SET updated_at=%s
-            WHERE chat_id=%s AND user_id=%s AND verification_admission=%s AND updated_at=%s
-            """,
-            (now, owed.chat_id, owed.user_id, owed.admission, owed.updated_at),
-        ) == 1
-
-    def challenge_owner(self, token_hash: str) -> tuple[int, int] | None:
-        """Group and member of a second-stage challenge that is open or waits to be carried out."""
-        row = self.query_one(
-            "SELECT chat_id, user_id FROM member_onboarding WHERE verification_token_hash=%s AND state<>%s",
-            (token_hash, OnboardingState.VERIFICATION_PENDING.value),
-        )
-        return None if row is None else (database_integer(row["chat_id"]), database_integer(row["user_id"]))
-
-    def reject_blocked_challenge(self, token_hash: str, user_id: int, now: str) -> GroupChallengeDecision | None:
-        """Turn the open or passed challenge of an account that is blocked by now into a rejection."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET state=%s, updated_at=%s, verification_retry_at=NULL, verification_blocked_state=state,
-                verification_decided_at=COALESCE(verification_decided_at, %s)
-            WHERE verification_token_hash=%s AND user_id=%s AND state IN (%s, %s, %s)
-              AND EXISTS (SELECT 1 FROM blocked_indicators
-                          WHERE indicator_type='telegram_user_id' AND indicator_value=%s)
-            """,
-            (
-                OnboardingState.DECLINED.value, now, now, token_hash, user_id,
-                OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value, str(user_id),
-            ),
-        )
-        return self.unfinished_rejection(token_hash=token_hash, user_id=user_id)
-
-    def resume_unblocked_challenge(
-        self, chat_id: int, user_id: int, token_hash: str | None, now: str, answer_until: str
-    ) -> bool:
-        """Undo such a rejection because the account was unblocked before its removal was sent.
-
-        An open question gets time until ``answer_until`` at least; a pass is carried out after all.
-        """
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET state=verification_blocked_state, verification_blocked_state=NULL, verification_retry_at=NULL,
-                verification_decided_at=CASE WHEN verification_blocked_state=%s THEN NULL
-                                             ELSE verification_decided_at END,
-                verification_expires_at=CASE WHEN verification_blocked_state=%s AND verification_expires_at<%s
-                                             THEN %s ELSE verification_expires_at END,
-                updated_at=%s
-            WHERE chat_id=%s AND user_id=%s AND state=%s AND verification_blocked_state IS NOT NULL
-              AND COALESCE(verification_token_hash, '')=COALESCE(%s, '')
-              AND NOT EXISTS (SELECT 1 FROM blocked_indicators
-                              WHERE indicator_type='telegram_user_id' AND indicator_value=%s)
-            """,
-            (
-                OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                OnboardingState.SECONDARY_VERIFICATION_PENDING.value, answer_until, answer_until, now,
-                chat_id, user_id, OnboardingState.DECLINED.value, token_hash, str(user_id),
-            ),
-        ) == 1
-
-    def drop_admission(self, chat_id: int, user_id: int, admission: str) -> bool:
-        """End exactly this admission without a second stage.
-
-        An approval that nobody saw take effect settles no other application by its time.
-        """
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET state=%s, verification_admission=NULL,
-                verification_session_at=CASE WHEN substr(verification_admission, 1, 10)='approving:' THEN NULL
-                                             ELSE verification_session_at END
-            WHERE chat_id=%s AND user_id=%s AND verification_admission=%s
-            """,
-            (OnboardingState.DECLINED.value, chat_id, user_id, admission),
-        ) == 1
-
-    def drop_owed_challenge(self, owed: OwedChallenge) -> bool:
-        """End an admission whose member is not in the group, so that they can apply again."""
-        return self.drop_admission(owed.chat_id, owed.user_id, owed.admission)
-
-    def set_group_challenge_message_id(
-        self, chat_id: int, user_id: int, message_id: int, now: str, expires_at: str,
-        token_hash: str | None = None,
-    ) -> bool:
-        """Store the delivered message and start the answer timer from delivery time."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET verification_message_id=%s, verification_expires_at=%s, updated_at=%s,
-                    verification_remaining_seconds=NULL
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                  AND verification_token_hash=COALESCE(%s, verification_token_hash)
-                """,
-                (
-                    message_id,
-                    expires_at,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    token_hash,
-                ),
-            )
-            if cursor.rowcount == 1:
-                _ = connection.execute(
-                    "DELETE FROM scheduled_message_deletions WHERE chat_id=%s AND message_id=%s",
-                    (chat_id, message_id),
-                )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def resolve_group_challenge(
-        self,
-        token_hash: str,
-        telegram_user_id: int,
-        selected_index: int,
-        now: str,
-        max_attempts: int = MAX_GROUP_CHALLENGE_ATTEMPTS,
-        next_token_hash: str | None = None,
-        next_answer_index: int | None = None,
-    ) -> GroupChallengeResolution:
-        """Atomically resolve a bound multiple-choice challenge and count wrong answers.
-
-        When ``next_token_hash`` is given, a non-final wrong answer rotates the challenge
-        to that new question in the same transaction, so the old buttons stop working
-        before anyone can retry them.
-        """
-        with closing(self._connect()) as connection:
-            _ = connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                """
-                SELECT chat_id, user_id, verification_answer_index, verification_attempts,
-                       verification_message_id, verification_expires_at, verification_decided_at
-                FROM member_onboarding
-                WHERE verification_token_hash=%s AND user_id=%s AND state=%s
-                  AND verification_expires_at > %s
-                  AND verification_message_id IS NOT NULL
-                """,
-                (
-                    token_hash,
-                    telegram_user_id,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    now,
-                ),
-            ).fetchone()
-            if row is None:
-                connection.rollback()
-                return GroupChallengeResolution(None, None, None, False, False, 0)
-            chat_id, user_id, answer_index, attempts = map(database_integer, row[:4])
-            message_id = database_integer(row[4]) if row[4] is not None else None
-            if selected_index == answer_index:
-                _ = connection.execute(
-                    """
-                    UPDATE member_onboarding
-                    SET state=%s, updated_at=%s, verification_decided_at=COALESCE(verification_decided_at, %s)
-                    WHERE chat_id=%s AND user_id=%s
-                    """,
-                    (OnboardingState.PENDING_FIRST_MESSAGE.value, now, now, chat_id, user_id),
-                )
-                connection.commit()
-                return GroupChallengeResolution(
-                    chat_id, user_id, message_id, True, False, max_attempts - attempts,
-                    decided_at=_optional_timestamp(row[6]) or now,
-                )
-
-            used_attempts = attempts + 1
-            terminal = used_attempts >= max_attempts
-            if terminal:
-                _ = connection.execute(
-                    """
-                    UPDATE member_onboarding
-                    SET state=%s, verification_attempts=%s, updated_at=%s,
-                        verification_decided_at=COALESCE(verification_decided_at, %s)
-                    WHERE chat_id=%s AND user_id=%s
-                    """,
-                    (OnboardingState.DECLINED.value, used_attempts, now, now, chat_id, user_id),
-                )
-            elif next_token_hash is not None:
-                # Protect the old card if a crash interrupts its edit/registration.
-                _ = connection.execute(
-                    """INSERT INTO scheduled_message_deletions(chat_id, message_id, due_at, verification_user_id)
-                    VALUES (%s, %s, %s, %s) ON CONFLICT(chat_id, message_id)
-                    DO UPDATE SET due_at=excluded.due_at, verification_user_id=excluded.verification_user_id""",
-                    (chat_id, message_id,
-                     (datetime.fromisoformat(now) + timedelta(minutes=30)).isoformat(), user_id),
-                )
-                _ = connection.execute(
-                    """
-                    UPDATE member_onboarding
-                    SET verification_attempts=%s, verification_token_hash=%s,
-                        verification_answer_index=%s, verification_message_id=NULL, updated_at=%s
-                    WHERE chat_id=%s AND user_id=%s
-                    """,
-                    (used_attempts, next_token_hash, next_answer_index, now, chat_id, user_id),
-                )
-            else:
-                _ = connection.execute(
-                    """
-                    UPDATE member_onboarding SET verification_attempts=%s, updated_at=%s
-                    WHERE chat_id=%s AND user_id=%s
-                    """,
-                    (used_attempts, now, chat_id, user_id),
-                )
-            connection.commit()
-        return GroupChallengeResolution(
-            chat_id, user_id, message_id, False, terminal, max_attempts - used_attempts,
-            str(row[5]),
-        )
-
-    def passed_group_challenge(
-        self, token_hash: str, user_id: int | None = None, chat_id: int | None = None
-    ) -> GroupChallengeResolution:
-        """A challenge already passed whose member is still waiting to be released."""
-        row = self.query_one(
-            """
-            SELECT chat_id, user_id, verification_message_id, updated_at, verification_decided_at
-            FROM member_onboarding
-            WHERE verification_token_hash=%s AND state IN (%s, %s)
-              AND user_id=COALESCE(%s, user_id) AND chat_id=COALESCE(%s, chat_id)
-            """,
-            (
-                token_hash, OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value,
-                user_id, chat_id,
-            ),
-        )
-        if row is None:
-            return GroupChallengeResolution(None, None, None, False, False, 0)
-        message_id = row["verification_message_id"]
-        return GroupChallengeResolution(
-            database_integer(row["chat_id"]), database_integer(row["user_id"]),
-            None if message_id is None else database_integer(message_id), True, False, 0,
-            decided_at=_optional_timestamp(row["verification_decided_at"]) or _optional_timestamp(row["updated_at"]),
-        )
-
-    def unfinished_rejection(
-        self, *, token_hash: str | None = None, chat_id: int | None = None, user_id: int | None = None
-    ) -> GroupChallengeDecision | None:
-        """A stored rejection whose member was not yet confirmed as removed."""
-        row = self.query_one(
-            """
-            SELECT chat_id, user_id, verification_message_id, verification_token_hash, verification_decided_at
-            FROM member_onboarding
-            WHERE state=%s AND verification_decided_at IS NOT NULL
-              AND COALESCE(verification_token_hash, '')=COALESCE(%s, verification_token_hash, '')
-              AND chat_id=COALESCE(%s, chat_id) AND user_id=COALESCE(%s, user_id)
-            """,
-            (OnboardingState.DECLINED.value, token_hash, chat_id, user_id),
-        )
-        if row is None:
-            return None
-        message_id = row["verification_message_id"]
-        return GroupChallengeDecision(
-            database_integer(row["chat_id"]), database_integer(row["user_id"]),
-            None if message_id is None else database_integer(message_id), False,
-            _optional_text(row["verification_token_hash"]), _optional_timestamp(row["verification_decided_at"]) or "",
-        )
-
-    def unfinished_group_decisions(
-        self, before: str, now: str, chat_ids: frozenset[int]
-    ) -> list[GroupChallengeDecision]:
-        """Settled challenges whose member was never confirmed as released or removed.
-
-        A settled row keeps its token (or decision time) until Telegram confirmed the action, so
-        whatever still has one after ``before`` was interrupted, for example by a restart.
-        Only served groups count towards the batch, and rows that failed wait for their next turn.
-        """
-        if not chat_ids:
-            return []
-        placeholders: list[LiteralString] = ["%s"] * len(chat_ids)
-        marks = ", ".join(placeholders)
-        return [
-            GroupChallengeDecision(
-                database_integer(row["chat_id"]), database_integer(row["user_id"]),
-                None if row["verification_message_id"] is None else database_integer(row["verification_message_id"]),
-                OnboardingState(str(row["state"])) is not OnboardingState.DECLINED,
-                _optional_text(row["verification_token_hash"]),
-                _optional_timestamp(row["decided_at"]) or before,
-            )
-            for row in self.query_all(
-                """
-                SELECT chat_id, user_id, state, verification_message_id, verification_token_hash,
-                       COALESCE(verification_decided_at, updated_at) AS decided_at
-                FROM member_onboarding
-                WHERE updated_at <= %s
-                  AND ((state IN (%s, %s) AND verification_token_hash IS NOT NULL)
-                       OR (state=%s AND verification_decided_at IS NOT NULL))
-                  AND (verification_retry_at IS NULL OR verification_retry_at <= %s)
-                  AND chat_id IN (""" + marks + """)
-                ORDER BY COALESCE(verification_retry_at, updated_at) LIMIT 100
-                """,
-                (
-                    before, OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value,
-                    OnboardingState.DECLINED.value, now, *chat_ids,
-                ),
-            )
-        ]
-
-    def defer_group_decision(self, decision: GroupChallengeDecision, now: str, retry_at: str | None) -> None:
-        """Send an unfinished decision to the back of the queue, or let it rest until ``retry_at``."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding SET updated_at=%s, verification_retry_at=%s
-            WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s, %s)
-              AND COALESCE(verification_token_hash, '')=COALESCE(%s, '')
-            """,
-            (
-                now, retry_at, decision.chat_id, decision.user_id, OnboardingState.PENDING_FIRST_MESSAGE.value,
-                OnboardingState.OBSERVING.value, OnboardingState.DECLINED.value, decision.token_hash,
-            ),
-        )
-
-    def retry_failed_group_challenge_edit(
-        self, chat_id: int, user_id: int, token_hash: str, message_id: int, now: str
-    ) -> bool:
-        """Retire an undeliverable rotation without resetting attempts or banning its user.
-
-        The old card cleanup and the recovery state are one transaction. A stale
-        failure must never overwrite an administrator's completed decision.
-        """
-        due_at = (datetime.fromisoformat(now) + timedelta(seconds=60)).isoformat()
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """UPDATE member_onboarding
-                SET verification_message_id=NULL, verification_token_hash=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                  AND verification_token_hash=%s
-                  AND (verification_message_id IS NULL OR verification_message_id=%s)""",
-                (now, chat_id, user_id, OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                 token_hash, message_id),
-            )
-            if cursor.rowcount != 1:
-                connection.rollback()
-                return False
-            row = connection.execute(
-                """SELECT verification_expires_at, verification_remaining_seconds
-                   FROM member_onboarding WHERE chat_id=%s AND user_id=%s""",
-                (chat_id, user_id),
-            ).fetchone()
-            if row is None:
-                connection.rollback()
-                raise RuntimeError("claimed verification disappeared")
-            if row[1] is None:
-                # The conditional UPDATE above owns this row until commit.
-                # Repeated Bot failures preserve the first frozen budget.
-                _ = connection.execute(
-                    """UPDATE member_onboarding SET verification_remaining_seconds=%s
-                       WHERE chat_id=%s AND user_id=%s""",
-                    (self._remaining_answer_seconds(row[0], now), chat_id, user_id),
-                )
-            _ = connection.execute(
-                """INSERT INTO scheduled_message_deletions(chat_id, message_id, due_at, verification_user_id)
-                VALUES (%s, %s, %s, %s) ON CONFLICT(chat_id, message_id)
-                DO UPDATE SET due_at=excluded.due_at, verification_user_id=excluded.verification_user_id""",
-                (chat_id, message_id, due_at, user_id),
-            )
-            connection.commit()
-        return True
-
-    @staticmethod
-    def _remaining_answer_seconds(deadline: object, paused_at: object) -> int:
-        expires = _optional_timestamp(deadline)
-        paused = _optional_timestamp(paused_at)
-        if expires is None or paused is None:
-            raise RuntimeError("answered challenge is missing its deadline or pause timestamp")
-        return max(0, ceil((datetime.fromisoformat(expires) - datetime.fromisoformat(paused)).total_seconds()))
-
-    def resolve_group_challenge_by_admin(
-        self, token_hash: str, now: str, approved: bool, chat_id: int | None = None,
-        callback_message_id: int | None = None,
-    ) -> GroupChallengeResolution:
-        """Let a group administrator settle one active post-join challenge."""
-        with closing(self._connect()) as connection:
-            _ = connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                """
-                SELECT chat_id, user_id, verification_attempts, verification_message_id, verification_decided_at
-                FROM member_onboarding
-                WHERE verification_token_hash=%s AND state=%s AND verification_expires_at > %s
-                  AND chat_id=COALESCE(%s, chat_id)
-                """,
-                (token_hash, OnboardingState.SECONDARY_VERIFICATION_PENDING.value, now, chat_id),
-            ).fetchone()
-            if row is None:
-                connection.rollback()
-                return GroupChallengeResolution(None, None, None, False, False, 0)
-            chat_id, user_id, attempts = map(database_integer, row[:3])
-            message_id = database_integer(row[3]) if row[3] is not None else callback_message_id
-            state = OnboardingState.PENDING_FIRST_MESSAGE if approved else OnboardingState.DECLINED
-            _ = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, updated_at=%s, verification_message_id=%s,
-                    verification_decided_at=COALESCE(verification_decided_at, %s)
-                WHERE chat_id=%s AND user_id=%s
-                """,
-                (state.value, now, message_id, now, chat_id, user_id),
-            )
-            connection.commit()
-        return GroupChallengeResolution(
-            chat_id, user_id, message_id, approved, not approved, MAX_GROUP_CHALLENGE_ATTEMPTS - attempts,
-            decided_at=_optional_timestamp(row[4]) or now,
-        )
-
-    def finalize_group_challenge(
-        self, chat_id: int, user_id: int, now: str, token_hash: str | None = None, *, review_at: str | None = None,
-        passed: bool = False,
-    ) -> bool:
-        """Clear replay material only after Telegram completed the member action.
-
-        False if it was already done, or the decision is no longer the current one: then its
-        message belongs to whoever did that.
-        ``passed`` also refuses an account that is on the block list by now.
-        ``review_at`` in the same step makes an administrator's review due, so it cannot be lost.
-        """
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_answer_index=NULL, verification_remaining_seconds=NULL,
-                    verification_decided_at=NULL, verification_held_until=NULL, verification_retry_at=NULL,
-                    verification_review_at=%s, verification_review_attempts=0,
-                    verification_blocked_state=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s, %s)
-                  AND COALESCE(verification_token_hash, '')=COALESCE(%s, verification_token_hash, '')
-                  AND NOT (%s=1 AND EXISTS (SELECT 1 FROM blocked_indicators
-                                            WHERE indicator_type='telegram_user_id' AND indicator_value=%s))
-                """,
-                (
-                    review_at,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    OnboardingState.OBSERVING.value,
-                    OnboardingState.DECLINED.value,
-                    token_hash,
-                    int(passed), str(user_id),
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def review_is_claimed(self, chat_id: int, user_id: int, due_at: str) -> bool:
-        """Whether the review taken on with this time is still needed."""
-        return self.query_one(
-            "SELECT 1 AS due FROM member_onboarding WHERE chat_id=%s AND user_id=%s AND verification_review_at=%s",
-            (chat_id, user_id, due_at),
-        ) is not None
-
-    def due_verification_reviews(self, now: str, chat_ids: frozenset[int]) -> list[tuple[int, int, str, int]]:
-        """Kept restrictions no administrator was told about yet: group, member, due time, attempts."""
-        if not chat_ids:
-            return []
-        condition, chats = _in_chats(chat_ids)
-        return [
-            (
-                database_integer(row["chat_id"]), database_integer(row["user_id"]),
-                str(_optional_timestamp(row["verification_review_at"])),
-                database_integer(row["verification_review_attempts"]),
-            )
-            for row in self.query_all(
-                """
-                SELECT chat_id, user_id, verification_review_at, verification_review_attempts
-                FROM member_onboarding WHERE verification_review_at <= %s AND state IN (%s, %s)
-                """ + condition + " ORDER BY verification_review_at LIMIT 50",
-                (now, OnboardingState.PENDING_FIRST_MESSAGE.value, OnboardingState.OBSERVING.value, *chats),
-            )
-        ]
-
-    def move_verification_review(
-        self, chat_id: int, user_id: int, due_at: str, next_at: str | None, message_id: int | None = None
-    ) -> bool:
-        """Take on a due review (``next_at`` is its next try), or finish it with None.
-
-        False if somebody else has it, or if it is no longer needed.
-        """
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET verification_review_at=%s, verification_review_attempts=verification_review_attempts+1,
-                verification_message_id=COALESCE(%s, verification_message_id)
-            WHERE chat_id=%s AND user_id=%s AND verification_review_at=%s
-            """,
-            (next_at, message_id, chat_id, user_id, due_at),
-        ) == 1
-
-    def request_verification_review(self, chat_id: int, user_id: int, due_at: str) -> None:
-        """Its message was overwritten, so it has to be shown again."""
-        _ = self.execute_write(
-            """
-            UPDATE member_onboarding SET verification_review_at=%s, verification_review_attempts=0
-            WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s) AND verification_token_hash IS NULL
-              AND verification_prior_mute=%s AND verification_hold_replaced=0
-            """,
-            (
-                due_at, chat_id, user_id, OnboardingState.PENDING_FIRST_MESSAGE.value,
-                OnboardingState.OBSERVING.value, PRIOR_MUTE_UNKNOWN,
-            ),
-        )
-
-    def consume_verification(
-        self,
-        token_hash: str,
-        telegram_user_id: int,
-        now: str,
-    ) -> tuple[int, int, str] | None:
-        """Atomically consume a one-time button token and return its verified join flow.
-
-        Refused, leaving the token alone, if the account has been blocked since it applied, or if
-        the member has applied again or left since.
-        """
-        with closing(self._connect()) as connection:
-            _ = connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                """
-                SELECT chat_id, user_id, verification_flow FROM member_onboarding
-                WHERE verification_token_hash=%s AND user_id=%s
-                  AND state=%s AND verification_expires_at > %s
-                  AND NOT EXISTS (SELECT 1 FROM blocked_indicators
-                                  WHERE indicator_type='telegram_user_id' AND indicator_value=%s)
-                  AND """ + _APPLICATION_CURRENT,
-                (
-                    token_hash, telegram_user_id, OnboardingState.VERIFICATION_PENDING.value, now,
-                    str(telegram_user_id),
-                ),
-            ).fetchone()
-            if row is None:
-                connection.rollback()
-                return None
-            _ = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_admission=%s, verification_session_at=%s,
-                    verification_requested_at=COALESCE(verification_requested_at, updated_at),
-                    joined_at=%s, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s
-                """,
-                (
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    # The second stage stays owed until its challenge exists, whatever interrupts this.
-                    approving_admission(token_hash) if str(row[2]) == "join_request" else _joined_admission(),
-                    _whole_second(now), now, now, row[0], row[1],
-                ),
-            )
-            connection.commit()
-        return database_integer(row[0]), database_integer(row[1]), str(row[2])
-
-    def has_current_initial_verification(
-        self, token_hash: str, telegram_user_id: int, now: str,
-    ) -> bool:
-        """Check a first-stage session without consuming its one-time token."""
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT 1 FROM member_onboarding
-                WHERE verification_token_hash=%s AND user_id=%s
-                  AND state=%s AND verification_flow=%s
-                  AND verification_expires_at > %s
-                  AND """ + _APPLICATION_CURRENT,
-                (
-                    token_hash, telegram_user_id,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    "join_request", now,
-                ),
-            ).fetchone()
-        return row is not None
-
-    def pending_initial_verification(
-        self, token_hash: str, telegram_user_id: int
-    ) -> tuple[int, int] | None:
-        """Find a still-pending first-stage request owned by the Telegram account.
-
-        Not one from before the member applied again or left: nothing may be decided about it any more.
-        """
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT chat_id, user_id FROM member_onboarding
-                WHERE verification_token_hash=%s AND user_id=%s AND state=%s AND verification_flow=%s
-                  AND """ + _APPLICATION_CURRENT,
-                (
-                    token_hash,
-                    telegram_user_id,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    "join_request",
-                ),
-            ).fetchone()
-        return (database_integer(row[0]), database_integer(row[1])) if row else None
-
-    def mark_initial_verification_failed(self, chat_id: int, user_id: int, token_hash: str, now: str) -> bool:
-        """Close exactly this first-stage request after Telegram has rejected it."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s AND verification_flow=%s
-                  AND verification_token_hash=%s
-                """,
-                (
-                    OnboardingState.DECLINED.value,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    "join_request",
-                    token_hash,
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def mark_first_message(self, chat_id: int, user_id: int, timestamp: str) -> bool:
-        """Returns true only for a member's first message after automatic verification."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, first_message_at=%s, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s AND first_message_at IS NULL
-                """,
-                (
-                    OnboardingState.OBSERVING.value, timestamp, timestamp, chat_id, user_id,
-                    OnboardingState.PENDING_FIRST_MESSAGE.value,
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
 
     def mark_first_observed_message(self, chat_id: int, user_id: int, timestamp: str) -> bool:
         """Return true exactly once for every sender observed in a specific group."""
@@ -5829,229 +4235,6 @@ class AuditRepository:
             )
             connection.commit()
         return cursor.rowcount == 1
-
-    def expired_pending_verifications(
-        self, now: str, delivery_deadline: str, chat_ids: frozenset[int] | None = None
-    ) -> list[tuple[int, int, str, OnboardingState, str | None]]:
-        """List unverified members whose deadline passed; callers perform Telegram actions.
-
-        The last value, the token hash, identifies the application or challenge that expired.
-
-        Undelivered second-stage challenges are included only once their deadline is at
-        or before the explicitly supplied ``delivery_deadline``. With ``chat_ids`` only those
-        groups are listed, so an empty set lists nothing.
-        """
-        if chat_ids is not None and not chat_ids:
-            return []
-        condition, chats = _in_chats(chat_ids)
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT chat_id, user_id, verification_flow, state, verification_token_hash
-                FROM member_onboarding
-                WHERE state IN (%s, %s) AND verification_expires_at IS NOT NULL
-                  AND verification_expires_at <= %s
-                  AND (state<>%s OR verification_message_id IS NOT NULL
-                       OR verification_expires_at <= %s)
-                """ + condition,
-                (
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    now,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    delivery_deadline,
-                    *chats,
-                ),
-            ).fetchall()
-        return [
-            (
-                database_integer(row[0]),
-                database_integer(row[1]),
-                str(row[2]),
-                OnboardingState(str(row[3])),
-                _optional_text(row[4]),
-            )
-            for row in rows
-        ]
-
-    def reopen_abandoned_expiries(self, before: str, chat_ids: frozenset[int] | None = None) -> int:
-        """Put first-stage timeouts back whose decline was cut off, for example by a restart.
-
-        Such a claim is a declined application that still has its token and deadline but no
-        second-stage decision. The deadline is over, so nobody can use its link meanwhile, and the
-        expiry worker checks everything again before it declines.
-        """
-        if chat_ids is not None and not chat_ids:
-            return 0
-        condition, chats = _in_chats(chat_ids)
-        return self.execute_write(
-            """
-            UPDATE member_onboarding SET state=%s
-            WHERE state=%s AND verification_flow='join_request' AND verification_decided_at IS NULL
-              AND verification_token_hash IS NOT NULL AND verification_expires_at IS NOT NULL
-              AND updated_at<=%s AND verification_expires_at<=%s
-            """ + condition,
-            (OnboardingState.VERIFICATION_PENDING.value, OnboardingState.DECLINED.value, before, before, *chats),
-        )
-
-    def retire_superseded_application(self, chat_id: int, user_id: int, token_hash: str | None, now: str) -> bool:
-        """Close a first stage that a newer application or a departure has settled, without telling Telegram."""
-        return self.execute_write(
-            """
-            UPDATE member_onboarding
-            SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL, updated_at=%s
-            WHERE chat_id=%s AND user_id=%s AND state=%s
-              AND COALESCE(verification_token_hash, '')=COALESCE(%s, '')
-              AND NOT """ + _APPLICATION_CURRENT,
-            (
-                OnboardingState.DECLINED.value, now, chat_id, user_id,
-                OnboardingState.VERIFICATION_PENDING.value, token_hash,
-            ),
-        ) == 1
-
-    def claim_expired_verification(
-        self,
-        chat_id: int,
-        user_id: int,
-        state: OnboardingState,
-        now: str,
-        delivery_deadline: str,
-        token_hash: str | None = None,
-    ) -> bool:
-        """Atomically reserve an expired verification before a Telegram-side action.
-
-        The expiry worker can otherwise read an expired row, an administrator can approve
-        it, and the worker can still ban that now-approved member using its stale read.
-        Moving the row out of the pending state before the external action makes the
-        administrator action and the timeout action mutually exclusive.
-
-        A first stage is only claimed while its application is the latest thing known of the member.
-        """
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, updated_at=%s,
-                    verification_requested_at=CASE WHEN state=%s THEN verification_requested_at
-                                                   ELSE COALESCE(verification_requested_at, updated_at) END,
-                    verification_decided_at=CASE WHEN state=%s THEN COALESCE(verification_decided_at, %s) END
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                  AND verification_expires_at IS NOT NULL AND verification_expires_at <= %s
-                  AND (state<>%s OR verification_message_id IS NOT NULL
-                       OR verification_expires_at <= %s)
-                  AND COALESCE(verification_token_hash, '')=COALESCE(%s, verification_token_hash, '')
-                  AND (state<>%s OR """ + _APPLICATION_CURRENT + ")",
-                (
-                    OnboardingState.DECLINED.value,
-                    now,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    now,
-                    chat_id,
-                    user_id,
-                    state.value,
-                    now,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    delivery_deadline,
-                    token_hash,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def reopen_expired_verification(
-        self, chat_id: int, user_id: int, state: OnboardingState, now: str, token_hash: str | None = None
-    ) -> None:
-        """Restore the first-stage timeout claimed at ``now`` when Telegram could not complete its action."""
-        with closing(self._connect()) as connection:
-            _ = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                  AND verification_expires_at IS NOT NULL AND updated_at=%s
-                  AND COALESCE(verification_token_hash, '')=COALESCE(%s, verification_token_hash, '')
-                """,
-                (
-                    state.value,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.DECLINED.value,
-                    now,
-                    token_hash,
-                ),
-            )
-            connection.commit()
-
-    def finalize_expired_verification(self, chat_id: int, user_id: int, now: str) -> bool:
-        """Clear sensitive verification fields after its Telegram-side timeout completed."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET verification_token_hash=NULL, verification_expires_at=NULL,
-                    verification_decided_at=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state=%s
-                """,
-                (now, chat_id, user_id, OnboardingState.DECLINED.value),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def mark_verification_expired(self, chat_id: int, user_id: int, now: str) -> bool:
-        """Consume a pending verification only after its Telegram-side rejection succeeded."""
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, verification_token_hash=NULL, verification_expires_at=NULL, updated_at=%s
-                WHERE chat_id=%s AND user_id=%s AND state IN (%s, %s) AND verification_expires_at <= %s
-                """,
-                (
-                    OnboardingState.DECLINED.value,
-                    now,
-                    chat_id,
-                    user_id,
-                    OnboardingState.VERIFICATION_PENDING.value,
-                    OnboardingState.SECONDARY_VERIFICATION_PENDING.value,
-                    now,
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
-    def reset_verification_after_approval_failure(
-        self,
-        chat_id: int,
-        user_id: int,
-        token_hash: str,
-        expires_at: str,
-        now: str,
-    ) -> bool:
-        """Restore the one-time token only when Telegram could not approve the request.
-
-        False if the member was seen joining meanwhile, so that the second stage has taken over,
-        or if a newer application has: its own token and admission stay.
-        """
-        with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE member_onboarding
-                SET state=%s, verification_token_hash=%s, verification_expires_at=%s, updated_at=%s,
-                    verification_admission=NULL, verification_session_at=NULL
-                WHERE chat_id=%s AND user_id=%s AND state=%s AND verification_admission=%s
-                """,
-                (
-                    OnboardingState.VERIFICATION_PENDING.value, token_hash, expires_at, now,
-                    chat_id, user_id, OnboardingState.PENDING_FIRST_MESSAGE.value,
-                    approving_admission(token_hash),
-                ),
-            )
-            connection.commit()
-        return cursor.rowcount == 1
-
 
 POSTGRES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS moderation_events (
@@ -6071,10 +4254,26 @@ CREATE TABLE IF NOT EXISTS moderation_events (
     reviewed_by_user_id BIGINT,
     reviewed_at TIMESTAMPTZ,
     content_version INTEGER NOT NULL DEFAULT 1,
+    ban_carried_out INTEGER NOT NULL DEFAULT 0,
+    decision_version INTEGER NOT NULL DEFAULT 0,
+    review_claim TEXT,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     UNIQUE(chat_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS message_revisions (
+    chat_id BIGINT NOT NULL,
+    message_id BIGINT NOT NULL,
+    revision INTEGER NOT NULL,
+    judged INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL,
+    edited INTEGER NOT NULL,
+    update_id BIGINT,
+    received_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_revisions_received ON message_revisions(received_at);
 CREATE TABLE IF NOT EXISTS member_onboarding (
     chat_id BIGINT NOT NULL,
     user_id BIGINT NOT NULL,
@@ -6373,6 +4572,7 @@ CREATE TABLE IF NOT EXISTS member_joins (
     chat_id BIGINT NOT NULL,
     user_id BIGINT NOT NULL,
     joined_at TIMESTAMPTZ NOT NULL,
+    reported INTEGER,
     PRIMARY KEY(chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS member_departures (
@@ -6502,11 +4702,18 @@ class PostgresAuditRepository(AuditRepository):
             for statement in POSTGRES_SCHEMA.split(";"):
                 if statement.strip():
                     _ = connection.execute(statement)
+            joins_without_source = connection.execute(
+                "SELECT 1 FROM pg_attribute WHERE attrelid='member_joins'::regclass AND attname='reported'"
+            ).fetchone() is None
             for statement in (
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS review_message_id BIGINT",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS reviewed_by_user_id BIGINT",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ",
                 "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS content_version INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS ban_carried_out INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS decision_version INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE moderation_events ADD COLUMN IF NOT EXISTS review_claim TEXT",
+                "ALTER TABLE member_joins ADD COLUMN IF NOT EXISTS reported INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_remaining_seconds INTEGER",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_ban_until TIMESTAMPTZ",
                 "ALTER TABLE member_onboarding ADD COLUMN IF NOT EXISTS verification_decided_at TIMESTAMPTZ",
@@ -6542,4 +4749,6 @@ class PostgresAuditRepository(AuditRepository):
                 "ALTER TABLE webhook_updates ADD COLUMN IF NOT EXISTS last_error TEXT",
             ):
                 _ = connection.execute(statement)
+            if joins_without_source:
+                _ = connection.execute(_RECOVER_REPORTED_JOINS)
             connection.commit()

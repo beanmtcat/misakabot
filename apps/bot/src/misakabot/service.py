@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 
-from .domain import Action, MessageInput, ModerationOutcome, ReviewStatus
+from .domain import Action, MessageInput, ModerationOutcome, ReviewStatus, SuspicionSignals
 from .llm import ModerationClient
 from .normalizer import normalize_message
 from .repository import AuditRepository
@@ -38,6 +38,8 @@ class ModerationService:
         )
         normalized = normalize_message(incoming.text, sender_name=sender_identity)
         signals = detect_suspicion(normalized, incoming.media_type)
+        if not self.repository.is_latest_revision(incoming):
+            return self._superseded(incoming, signals)
         has_concrete_suspicion = signals.is_suspicious
         if force_llm_review and not signals.is_suspicious:
             signals = replace(
@@ -65,8 +67,10 @@ class ModerationService:
                 action, review = Action.NEEDS_REVIEW, ReviewStatus.PENDING
             else:
                 action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
-            event_id = self.repository.record(incoming, normalized, signals, verdict, action, review)
-            content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
+            stored = self.repository.record_judgement(incoming, normalized, signals, verdict, action, review)
+            if stored is None:
+                return self._superseded(incoming, signals)
+            event_id, content_version = stored
             logger.info(
                 "moderation.first_observed_audited chat_id=%s message_id=%s user_id=%s action=%s event_id=%s",
                 incoming.chat_id,
@@ -77,10 +81,12 @@ class ModerationService:
             )
             return ModerationOutcome(action, verdict, signals, event_id, content_version=content_version)
         if not signals.is_suspicious and not signals.requires_semantic_review:
-            event_id = self.repository.record(
+            stored = self.repository.record_judgement(
                 incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED
             )
-            content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
+            if stored is None:
+                return self._superseded(incoming, signals)
+            event_id, content_version = stored
             logger.info(
                 "moderation.allowed chat_id=%s message_id=%s user_id=%s signal_score=%s",
                 incoming.chat_id, incoming.message_id, incoming.user_id, signals.score,
@@ -107,10 +113,12 @@ class ModerationService:
                 incoming.user_id,
                 error,
             )
-            event_id = self.repository.record(
+            stored = self.repository.record_judgement(
                 incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED
             )
-            return ModerationOutcome(Action.ALLOW, None, signals, event_id)
+            if stored is None:
+                return self._superseded(incoming, signals)
+            return ModerationOutcome(Action.ALLOW, None, signals, stored[0], content_version=stored[1])
 
         # Kimi only classifies the message. It never deletes or bans a member:
         # every advertising verdict that meets the review threshold is sent to
@@ -119,8 +127,10 @@ class ModerationService:
             action, review = Action.NEEDS_REVIEW, ReviewStatus.PENDING
         else:
             action, review = Action.ALLOW, ReviewStatus.NOT_REQUIRED
-        event_id = self.repository.record(incoming, normalized, signals, verdict, action, review)
-        content_version = self.repository.moderation_event_version(event_id, incoming.chat_id)
+        stored = self.repository.record_judgement(incoming, normalized, signals, verdict, action, review)
+        if stored is None:
+            return self._superseded(incoming, signals)
+        event_id, content_version = stored
         logger.info(
             "moderation.resolved chat_id=%s message_id=%s user_id=%s action=%s confidence=%.2f category=%s event_id=%s",
             incoming.chat_id, incoming.message_id, incoming.user_id, action,
@@ -128,8 +138,16 @@ class ModerationService:
         )
         return ModerationOutcome(action, verdict, signals, event_id, content_version=content_version)
 
-    def record_administrator_message(self, incoming: MessageInput) -> int:
-        """Keep an audit trail for group administrators without moderating them."""
+    @staticmethod
+    def _superseded(incoming: MessageInput, signals: SuspicionSignals) -> ModerationOutcome:
+        logger.info(
+            "moderation.superseded_by_edit chat_id=%s message_id=%s revision=%s",
+            incoming.chat_id, incoming.message_id, incoming.revision,
+        )
+        return ModerationOutcome(Action.ALLOW, None, signals, superseded=True)
+
+    def record_administrator_message(self, incoming: MessageInput) -> int | None:
+        """Keep an audit trail for group administrators without moderating them. None if edited since."""
         sender_identity = " ".join(
             part for part in (incoming.display_name, incoming.username) if part
         )
@@ -139,6 +157,7 @@ class ModerationService:
             signals,
             reasons=(*signals.reasons, "群管理员发言：仅记录，跳过审核"),
         )
-        return self.repository.record(
+        stored = self.repository.record_judgement(
             incoming, normalized, signals, None, Action.ALLOW, ReviewStatus.NOT_REQUIRED,
         )
+        return None if stored is None else stored[0]

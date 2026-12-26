@@ -150,13 +150,10 @@ class JoinGuard:
             last_attack_at.isoformat() if last_attack_at else None,
             current_iso,
         )
-        revision = self.repository.mark_join_request_event(
-            request.chat_id,
-            request.user_id,
-            requested_iso,
-            "rejected" if reject else "verification",
-            reason,
-            current_iso,
+        revision = self.repository.refuse_join_request(
+            request, reason, current_iso
+        ) if reject else self.repository.mark_join_request_event(
+            request.chat_id, request.user_id, requested_iso, "verification", reason, current_iso
         )
         notify = mode is not JoinGuardMode.NORMAL and self.repository.claim_join_guard_notice(
             request.chat_id,
