@@ -7,13 +7,15 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .domain import MAX_MUTE_MINUTES, MIN_MUTE_MINUTES
+
 _WAKE_PREFIX_RE = re.compile(r"^\s*猫猫\s*[，,：:！!?？~～\s]*")
 _TRAILING_PUNCT = " \t\r\n!！?？.。~～,，·…、;；:："
 _PLAIN_CHECKIN_WORDS = frozenset({"签到", "打卡"})
 _SLASH_CHECKIN_COMMANDS = frozenset({"签到", "checkin"})
 
-CHECKIN_MUTE_MIN_MINUTES: int = 1
-CHECKIN_MUTE_MAX_MINUTES: int = 10
+CHECKIN_MUTE_MIN_MINUTES: int = MIN_MUTE_MINUTES
+CHECKIN_MUTE_MAX_MINUTES: int = MAX_MUTE_MINUTES
 
 # Reaction put on the check-in message when the mute could not be applied
 # (admins/owner, or missing rights). Telegram's bot reaction whitelist has no 🙄;
@@ -42,6 +44,13 @@ class CheckinOutcome:
     handled: bool
     mute_minutes: int | None = None
     reply_text: str | None = None
+
+
+def strip_bot_address(text: str, bot_username: str | None) -> str:
+    """Drop an ``@Bot`` mention and wake word, leaving what the member actually said."""
+    if bot_username:
+        text = re.sub(rf"@{re.escape(bot_username)}(?![A-Za-z0-9_])", " ", text, flags=re.IGNORECASE)
+    return _WAKE_PREFIX_RE.sub("", text).strip()
 
 
 def is_checkin_trigger(text: str, *, bot_username: str | None = None) -> bool:

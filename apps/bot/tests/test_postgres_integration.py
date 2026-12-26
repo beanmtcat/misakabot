@@ -28,6 +28,9 @@ class _BorrowedConnection:
     def execute(self, sql, parameters=()):
         return self._connection.execute(sql, parameters)
 
+    def execute_many(self, sql, rows):
+        self._connection.execute_many(sql, rows)
+
     def commit(self) -> None:
         self._connection.commit()
 

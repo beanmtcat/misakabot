@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -21,6 +22,41 @@ class ReviewStatus(StrEnum):
     PENDING = "pending"
     CONFIRMED = "confirmed"
     FALSE_POSITIVE = "false_positive"
+
+
+# Every ordinary mute, whoever asks for it. Entry verification is no mute of this kind: it has its
+# own open-ended gateway operation.
+MIN_MUTE_MINUTES = 1
+MAX_MUTE_MINUTES = 10
+DEFAULT_MUTE_MINUTES = 10
+# How Telegram reports a restriction without an end.
+FOREVER = datetime.fromtimestamp(0, timezone.utc)
+
+
+def is_mute_length(minutes: object) -> bool:
+    return isinstance(minutes, int) and not isinstance(minutes, bool) and (
+        MIN_MUTE_MINUTES <= minutes <= MAX_MUTE_MINUTES
+    )
+
+
+class MuteLimitError(ValueError):
+    """A mute outside the allowed length, refused before Telegram was asked."""
+
+
+class MuteMinutes(int):
+    """A mute length together with the exact moment it ends.
+
+    Whoever orders a mute stores ``until`` and the gateway sends that same value, so the
+    restriction can later be recognised by its expiry however long the steps between took.
+    """
+
+    def __new__(cls, minutes: int, until: datetime) -> MuteMinutes:
+        del until
+        return super().__new__(cls, minutes)
+
+    def __init__(self, minutes: int, until: datetime) -> None:
+        super().__init__()
+        self.until: datetime = until
 
 
 class OnboardingState(StrEnum):
@@ -250,4 +286,6 @@ class ReplyRequest:
     memories: tuple[str, ...] = ()
     knowledge: tuple[str, ...] = ()
     dmit_allowed: bool = False
+    # Pre-bound to the sender and the time they asked for. None hides the tool.
+    self_mute: Callable[[], Awaitable[str]] | None = None
     now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

@@ -20,6 +20,7 @@ def build_onboarding_router(
     onboarding: OnboardingService,
     allowed_group_ids: frozenset[int],
     admin: AdminActions,
+    bot_user_id: int | None = None,
 ) -> Router:
     router = Router(name="onboarding")
     is_authorized_admin = admin.is_authorized_admin
@@ -95,6 +96,15 @@ def build_onboarding_router(
             _ = await onboarding.mark_member_departed(
                 event.chat.id, member.id, event.date, kicked=new_status == "kicked",
             )
+        elif (
+            was_member == is_member  # also of somebody who left: restrictions outlive that
+            and bot_user_id is not None
+            and event.from_user.id not in {bot_user_id, member.id}
+            and False in {
+                getattr(state, "can_send_messages", None) for state in (event.old_chat_member, event.new_chat_member)
+            }
+        ):
+            onboarding.note_restriction_changed(event.chat.id, member.id, event.date)
         logger.info(
             (
                 "group_member_role_changed cache_invalidated chat_id=%s user_id=%s "

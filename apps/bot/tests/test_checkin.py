@@ -4,14 +4,14 @@ import asyncio
 import tempfile
 import unittest
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import RestrictChatMember, SendMessage
-from aiogram.types import Message, ReactionTypeEmoji, Update, User
+from aiogram.methods import GetChatMember, RestrictChatMember, SendMessage
+from aiogram.types import ChatMemberMember, ChatMemberRestricted, Message, ReactionTypeEmoji, Update, User
 
 from misakabot.checkin import (
     CHECKIN_MUTE_FAILED_REACTION,
@@ -115,6 +115,8 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         def _fake_session_call(*args: object, **kwargs: object) -> Message | bool:
             if len(args) >= 2 and isinstance(args[1], RestrictChatMember):
                 return True
+            if len(args) >= 2 and isinstance(args[1], GetChatMember):
+                return self.member_status(args[1].user_id)
             self._next_sent_message_id += 1
             return Message(
                 message_id=self._next_sent_message_id,
@@ -123,6 +125,9 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
                 text="reply",
             )
 
+        self.member_status = lambda user_id: ChatMemberMember(
+            user=User(id=user_id, is_bot=False, first_name="Member")
+        )
         self.session.side_effect = _fake_session_call
         self.gateway = AiogramGateway(self.bot, self.repository)
         self.gateway.is_group_administrator = AsyncMock(return_value=False)
@@ -153,6 +158,11 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
                 await task
         await self.bot.session.close()
         self.directory.cleanup()
+
+    def _writes(self) -> list[object]:
+        """Requests that change something, without the member lookups."""
+        methods = [call.args[1] for call in self.session.await_args_list]
+        return [method for method in methods if not isinstance(method, GetChatMember)]
 
     async def _feed(
         self,
@@ -188,7 +198,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
             await self._feed(text, user_id=uid, message_id=mid)
 
         self.client.reply.assert_not_awaited()
-        methods = [call.args[1] for call in self.session.await_args_list]
+        methods = self._writes()
         self.assertEqual(len(methods), 8)
         for idx, (expected_mid, expected_uid) in enumerate(((10, 42), (11, 42), (12, 43), (13, 44))):
             restrict, reply = methods[2 * idx], methods[2 * idx + 1]
@@ -212,7 +222,7 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self._feed("昨天忘记签到了", user_id=45, message_id=14)
         await self._feed("签到", chat_id=-999, user_id=46, message_id=15)
         self.client.reply.assert_not_awaited()
-        self.assertEqual(len(self.session.await_args_list), 8)
+        self.assertEqual(len(self._writes()), 8)
 
     async def test_checkin_disabled_treats_triggers_as_normal_messages(self) -> None:
         disabled_dispatcher = build_dispatcher(
@@ -251,11 +261,31 @@ class CheckinRoutingTests(unittest.IsolatedAsyncioTestCase):
             checkin_delete_after_seconds=300,
         )
         await self._feed("签到", dispatcher=no_llm_dispatcher, user_id=60, message_id=30)
-        self.assertEqual(len(self.session.await_args_list), 2)
-        self.assertIsInstance(self.session.await_args_list[0].args[1], RestrictChatMember)
-        self.assertIsInstance(self.session.await_args_list[1].args[1], SendMessage)
+        self.assertEqual(len(self._writes()), 2)
+        self.assertIsInstance(self._writes()[0], RestrictChatMember)
+        self.assertIsInstance(self._writes()[1], SendMessage)
         # Even if legacy checkin_delete_after_seconds is set, original message is NOT deleted
         self.assertEqual(self.repository.query_all("SELECT * FROM scheduled_message_deletions"), [])
+
+    async def test_replayed_checkin_never_replaces_a_later_punishment(self) -> None:
+        original = self.session.side_effect
+
+        def reply_fails(*args: object, **kwargs: object) -> object:
+            if len(args) >= 2 and isinstance(args[1], SendMessage):
+                raise RuntimeError("telegram down")
+            return original(*args, **kwargs)
+
+        self.session.side_effect = reply_fails
+        await self._feed("签到", user_id=70, message_id=40)
+        self.session.side_effect = original
+        self.member_status = lambda user_id: ChatMemberRestricted.model_construct(
+            status="restricted", is_member=True, can_send_messages=False,
+            until_date=datetime.now(timezone.utc) + timedelta(hours=5),
+        )  # an administrator muted them for longer meanwhile
+        await self._feed("签到", user_id=70, message_id=40)
+        await self._feed("签到", user_id=70, message_id=41)
+        restricts = [method for method in self._writes() if isinstance(method, RestrictChatMember)]
+        self.assertEqual(len(restricts), 1)
 
     async def test_reply_failure_logs_without_raising_or_invoking_llm(self) -> None:
         restrict = AsyncMock()

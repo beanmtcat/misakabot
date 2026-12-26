@@ -98,10 +98,12 @@ class VerificationDepartureTests(unittest.IsolatedAsyncioTestCase):
         for state in (OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING):
             with self.subTest(state=state):
                 self.repository.execute_write("DELETE FROM member_onboarding")
+                self.gateway.group_members.add((-1, 42))  # the clock stands still, so a join is looked up
                 pending = await self.service.start_direct_join(DirectJoinInput(chat_id=-1, user_id=42, joined_at=self.base))
                 await self.service.resolve_group_challenge_by_admin(pending.callback_data, True, chat_id=-1)
                 if state is OnboardingState.OBSERVING:
                     self.service.mark_first_message(-1, 42, self.base)
+                self.gateway.group_members.discard((-1, 42))
                 self.assertTrue(await self.leave())
                 self.assertEqual(self.snapshot().state, OnboardingState.DECLINED)
                 self.assertEqual(self.gateway.banned, [])
@@ -169,13 +171,14 @@ class VerificationDepartureTests(unittest.IsolatedAsyncioTestCase):
             approval = asyncio.create_task(self.service.resolve_group_challenge_by_admin(token, True, chat_id=-1))
             try:
                 await asyncio.wait_for(entered.wait(), 1)
-                self.assertFalse(await self.leave())
+                self.assertTrue(await self.leave())  # ends the membership, but bans nobody who passed
                 self.assertEqual(self.gateway.banned, [])
             finally:
                 finish.set()
                 result = await approval
         self.assertTrue(result.accepted)
-        self.assertEqual(self.snapshot().state, OnboardingState.PENDING_FIRST_MESSAGE)
+        self.assertEqual(self.snapshot().state, OnboardingState.DECLINED)
+        self.assertIsNone(self.snapshot().left_hold)  # the release was already on its way and landed
 
     async def test_kicked_pending_member_only_retires_card_without_extra_ban(self) -> None:
         await self.joined()
@@ -263,7 +266,7 @@ class VerificationDepartureTests(unittest.IsolatedAsyncioTestCase):
             answer = asyncio.create_task(self.service.verify_group_challenge(self.callback(correct=True), 42))
             try:
                 await asyncio.wait_for(entered.wait(), 1)
-                self.assertFalse(await self.leave())
+                self.assertTrue(await self.leave())  # ends the membership, but bans nobody who passed
                 self.assertEqual(self.gateway.banned, [])
             finally:
                 finish.set()
@@ -283,6 +286,7 @@ class VerificationDepartureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.attempts_left, MAX_GROUP_CHALLENGE_ATTEMPTS - 1)
         self.repository.finalize_group_challenge(-1, 42, self.base.isoformat())
         await self.service.mark_member_departed(-1, 42, self.base)
+        self.gateway.group_members.add((-1, 42))  # back within the same second
         await self.service.start_direct_join(DirectJoinInput(chat_id=-1, user_id=42, joined_at=self.base))
         with patch.object(self.gateway, "update_group_vps_challenge", new=AsyncMock(side_effect=RuntimeError("edit failed"))):
             await self.service.verify_group_challenge(self.callback(), 42)

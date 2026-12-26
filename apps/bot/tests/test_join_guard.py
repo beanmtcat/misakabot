@@ -161,6 +161,47 @@ class JoinGuardTests(unittest.TestCase):
         self.assertEqual(mode, JoinGuardMode.HIGH)
         self.assertEqual(after_until, initial_until)
 
+    def test_stale_request_does_not_trigger_repeat_cooldown(self) -> None:
+        stale_at = self.now - timedelta(minutes=10)
+        stale_decision = self.guard.evaluate(self.request(9, "正常用户", stale_at), self.now)
+        self.assertTrue(stale_decision.reject)
+        self.assertEqual(stale_decision.reason, "stale_request")
+
+        fresh_at = self.now + timedelta(minutes=1)
+        fresh_decision = self.guard.evaluate(self.request(9, "正常用户", fresh_at), fresh_at)
+        self.assertFalse(fresh_decision.reject)
+        self.assertEqual(fresh_decision.reason, "verification")
+
+    def test_repeat_cooldown_retries_do_not_extend_24_hour_window(self) -> None:
+        for user_id, name in enumerate(("durham", "metcalf", "simpson"), start=1):
+            self.guard.evaluate(self.request(user_id, name), self.now)
+
+        retry_at = self.now + timedelta(hours=12)
+        during = self.guard.evaluate(self.request(3, "张三", retry_at), retry_at)
+        self.assertTrue(during.reject)
+        self.assertEqual(during.reason, "repeat_cooldown")
+
+        # 24h after the original rejection (only 12h after the retry), cooldown expires.
+        after_cooldown = self.now + timedelta(hours=24, minutes=1)
+        allowed = self.guard.evaluate(self.request(3, "张三", after_cooldown), after_cooldown)
+        self.assertFalse(allowed.reject)
+        self.assertEqual(allowed.reason, "verification")
+
+    def test_unblock_user_clears_join_guard_cooldown(self) -> None:
+        for user_id, name in enumerate(("durham", "metcalf", "simpson"), start=1):
+            self.guard.evaluate(self.request(user_id, name), self.now)
+
+        retry_at = self.now + timedelta(hours=1)
+        blocked = self.guard.evaluate(self.request(3, "张三", retry_at), retry_at)
+        self.assertTrue(blocked.reject)
+        self.assertEqual(blocked.reason, "repeat_cooldown")
+
+        self.assertTrue(self.repository.unblock_user(3, -100123))
+        after_unban = self.now + timedelta(hours=3)
+        allowed = self.guard.evaluate(self.request(3, "张三", after_unban), after_unban)
+        self.assertFalse(allowed.reject)
+        self.assertEqual(allowed.reason, "verification")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,12 +8,30 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 from urllib.parse import urlencode
 
-from .domain import DirectJoinInput, EMPTY_IDS, JoinRequestInput, JoinVerificationOutcome, OnboardingState, MAX_GROUP_CHALLENGE_ATTEMPTS
+from .domain import DirectJoinInput, EMPTY_IDS, FOREVER, JoinRequestInput, JoinVerificationOutcome, OnboardingState, MAX_GROUP_CHALLENGE_ATTEMPTS
 from .join_guard import JoinGuard, JoinGuardDecision, JoinGuardMode, JoinGuardPolicy
 from .join_questions import GLOSSARY_QUESTIONS
-from .repository import AuditRepository
+from .mute_ledger import (
+    VERIFICATION_BAN,
+    VERIFICATION_HOLD,
+    VERIFICATION_RELEASE,
+    MemberBusyError,
+    MemberLock,
+    MuteLedger,
+    is_unknown_outcome,
+    same_expiry,
+)
+from .repository import (
+    PRIOR_MUTE_UNKNOWN,
+    AuditRepository,
+    GroupChallengeDecision,
+    GroupChallengeSnapshot,
+    OwedChallenge,
+    approving_admission,
+)
 from .telegram_gateway import TelegramGateway
 
 logger = logging.getLogger(__name__)
@@ -36,7 +54,24 @@ class OnboardingService:
         "✅ 入群二次验证通过\n\n"
         "欢迎加入群组。请遵守群规；首次发言仍会进行 AI 内容审核。"
     )
+    GROUP_CHALLENGE_KEPT_TEXT: str = (
+        "✅ 入群二次验证通过\n\n"
+        "该成员当前的限制不是由本次验证设置的，已保留。如需解除，请管理员在群成员管理中操作。"
+    )
+    GROUP_CHALLENGE_UNCLEAR_TEXT: str = (
+        "✅ 入群二次验证通过\n\n"
+        "⚠️ 该成员入群时未能查询到是否已有禁言。为避免误解除管理员的禁言，当前限制已保留，"
+        "请管理员核实后在群成员管理中解除。"
+    )
+    GROUP_CHALLENGE_LEFT_TEXT: str = "✅ 入群二次验证通过\n\n该用户已自行退出群组，再次入群时需重新验证。"
+    GROUP_CHALLENGE_REMOVED_TEXT: str = "✅ 入群二次验证通过\n\n该用户之后已被移出群组，再次入群时需重新验证。"
     GROUP_CHALLENGE_FAILURE_TEXT: str = "❌ 入群二次验证未通过\n\n该用户已被移出群组。"
+    GROUP_CHALLENGE_FAILURE_SKIPPED_TEXT: str = (
+        "❌ 入群二次验证未通过\n\n该成员当前已由管理员另行处理，未自动移出群组。"
+    )
+    REJECTION_PENDING_TEXT: str = "已记录验证未通过，移出群组的结果暂未确认，后台会继续处理，无需重复操作。"
+    REJECTION_KEPT_TEXT: str = "已记录验证未通过；该成员的限制已被另行调整，因此没有自动移出，如需移出请在群成员管理中操作。"
+    ALREADY_PASSED_TEXT: str = "验证已通过，正在或已经处理完成，请以群内的验证消息为准。"
     INITIAL_VERIFICATION_TIMEOUT_TEXT: str = "⌛ 入群申请已超时\n\n该用户未在规定时间内完成安全验证，申请已自动拒绝。"
     INITIAL_VERIFICATION_FAILURE_TEXT: str = "❌ 入群申请验证失败\n\n该用户未通过安全验证，申请已自动拒绝。"
     STALE_INITIAL_VERIFICATION_TEXT: str = "此验证会话已失效，请在 Telegram 私聊中点击最新的“开始安全验证”按钮。"
@@ -45,6 +80,20 @@ class OnboardingService:
     UNDELIVERED_CHALLENGE_GRACE_MINUTES: int = 30
     RECOVERED_CHALLENGE_MINIMUM_SECONDS: int = 60
     TEMPORARY_NOTICE_DELETE_SECONDS: int = 60
+    # Longer than chat commands wait: this restriction protects the group.
+    MEMBER_LOCK_WAIT_SECONDS: float = 30.0
+    # An unverified member must not be able to speak while Telegram is slow to say what is in force.
+    PRIOR_MUTE_LOOKUP_SECONDS: float = 5.0
+    # How often a lookup is repeated because a change was reported while it was under way.
+    HOLD_LOOKUPS: int = 3
+    REVIEW_TIMEOUT_SECONDS: float = 30.0
+    # Telegram takes an end closer than this as "forever", so such a mute runs out here instead.
+    MIN_RESTORED_MUTE: timedelta = timedelta(seconds=40)
+    # A settled challenge older than this no longer has a running handler that will finish it.
+    UNFINISHED_DECISION_SECONDS: int = 60
+    # Older releases set verification restrictions that end; those challenges are still recognised.
+    VERIFICATION_HOLD_DAYS: int = 365
+    HOLD_SAFETY_MARGIN: timedelta = timedelta(minutes=5)
     MANUAL_JOIN_WELCOME_TEXT: str = (
         "✅ 管理员已批准入群申请\n\n"
         "欢迎加入群组。请完成下方二次验证；完成前暂不能发言。"
@@ -117,6 +166,9 @@ class OnboardingService:
     ) -> None:
         self.repository: AuditRepository = repository
         self.gateway: TelegramGateway = gateway
+        self._members: MuteLedger = MuteLedger(
+            repository, active_mute_until=lambda chat_id, user_id: self.gateway.active_mute_until(chat_id, user_id)
+        )
         self.verification_ttl_minutes: int = verification_ttl_minutes
         self.secondary_verification_ttl_minutes: int = secondary_verification_ttl_minutes
         self.secondary_verification_ban_hours: int = secondary_verification_ban_hours
@@ -152,6 +204,21 @@ class OnboardingService:
                 if not self._is_terminal_expiry_error(error):
                     raise
             return PendingJoin(self.repository.onboarding_state(request.chat_id, request.user_id) or OnboardingState.DECLINED, None)
+        try:
+            rejected = await self._rejection_blocks_join(request.chat_id, request.user_id)
+        except Exception:
+            logger.warning(
+                "onboarding.rejection_unfinished_at_join chat_id=%s user_id=%s",
+                request.chat_id, request.user_id, exc_info=True,
+            )
+            rejected = True  # it still stands, so there is no new question yet
+        if rejected:
+            try:
+                await self.gateway.decline_join_request(request.chat_id, request.user_id)
+            except Exception as error:
+                if not self._is_terminal_expiry_error(error):
+                    raise
+            return PendingJoin(OnboardingState.DECLINED, None)
         guard = self.join_guard.evaluate(request)
         if guard.notify_admins:
             await self._notify_join_guard(request, guard)
@@ -295,9 +362,22 @@ class OnboardingService:
     async def mark_member_departed(
         self, chat_id: int, user_id: int, departed_at: datetime, *, kicked: bool = False,
     ) -> bool:
-        """An unfinished voluntary departure fails verification; kicks only retire cards."""
+        """An unfinished voluntary departure fails verification; kicks never add a ban of ours.
+
+        Either ends a passed membership, so coming back means a new question.
+        """
         now = datetime.now(timezone.utc)
-        if self.repository.claim_verification_departure(chat_id, user_id, now.isoformat(), kicked=kicked):
+        left_at = departed_at.astimezone(timezone.utc).isoformat()
+        if self.repository.rejoined_in_the_same_second(chat_id, user_id, left_at):
+            # Repeated after the member was found to be back, unless they have really left again.
+            if not await self._left_the_group(chat_id, user_id):
+                logger.info("onboarding.repeated_departure_ignored chat_id=%s user_id=%s", chat_id, user_id)
+                return False
+            self.repository.forget_same_second_rejoin(chat_id, user_id, left_at)
+        self.repository.record_member_departure(chat_id, user_id, left_at)
+        if self.repository.claim_verification_departure(
+            chat_id, user_id, now.isoformat(), kicked=kicked, departed_at=left_at
+        ):
             if kicked:
                 snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
                 await self._replace_group_challenge_message(
@@ -305,22 +385,61 @@ class OnboardingService:
                     "❌ 入群二次验证已终止\n\n该用户已被移出群组。",
                     delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
                 )
+                await self._verify_who_came_back(chat_id, user_id, left_at)
             else:
                 _ = await self._complete_verification_departure(chat_id, user_id, now.isoformat())
             return True
-        if kicked:
+        # Before the state is retired: an unfinished pass still has its question in the group.
+        snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
+        changed = self.repository.mark_member_departed(chat_id, user_id, left_at, kicked=kicked)
+        if not changed:
             return False
-        changed = self.repository.mark_member_departed(chat_id, user_id, departed_at.isoformat())
-        if changed:
-            logger.info("onboarding.member_departed chat_id=%s user_id=%s", chat_id, user_id)
-        return changed
+        logger.info("onboarding.member_departed chat_id=%s user_id=%s", chat_id, user_id)
+        # Also the card that waits for an administrator, who has nothing to check any more.
+        if snapshot is not None and (snapshot.token_hash is not None or snapshot.prior_mute == PRIOR_MUTE_UNKNOWN):
+            await self._replace_group_challenge_message(
+                chat_id, snapshot.message_id, user_id,
+                self.GROUP_CHALLENGE_REMOVED_TEXT if kicked else self.GROUP_CHALLENGE_LEFT_TEXT,
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+            )
+        await self._verify_who_came_back(chat_id, user_id, left_at)
+        return True
 
-    async def _complete_verification_departure(self, chat_id: int, user_id: int, claimed_at: str) -> bool:
+    async def _verify_who_came_back(self, chat_id: int, user_id: int, left_at: str) -> None:
+        """Reports can arrive in the wrong order: the member is back, and was still taken for known."""
+        joined_at = self.repository.member_joined_after(chat_id, user_id, left_at)
+        if joined_at is not None and self.repository.challenge_owed(chat_id, user_id):
+            _ = await self.start_direct_join(DirectJoinInput(
+                chat_id=chat_id, user_id=user_id, joined_at=joined_at,
+                username=self.repository.onboarding_username(chat_id, user_id),
+            ))
+
+    async def _join_is_outdated(self, joined: DirectJoinInput) -> bool:
+        """Whether this join is from before the member last left, and only arrived or was repeated now.
+
+        Within the same second Telegram's times do not tell, so it is asked. Raises if it cannot say.
+        """
+        left_at = self.repository.member_left_at(joined.chat_id, joined.user_id)
+        if left_at is None or joined.joined_at > left_at:
+            return False
+        if joined.joined_at < left_at or await self._left_the_group(joined.chat_id, joined.user_id):
+            return True
+        # Remembered, or a repeated report of that departure would end this membership.
+        return not self.repository.confirm_same_second_rejoin(joined.chat_id, joined.user_id, joined.joined_at)
+
+    async def _complete_verification_departure(
+        self, chat_id: int, user_id: int, claimed_at: str, *, retry: bool = False
+    ) -> bool:
         snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
         try:
             # An action cannot outlive the two-minute durable retry lease.
-            async with asyncio.timeout(60):
-                await self._ban_failed_verification(chat_id, user_id)
+            async with asyncio.timeout(60), self._members.member_lock(
+                # A verification restriction on its way must land first: it could undo the ban.
+                chat_id, user_id, wait_seconds=self.MEMBER_LOCK_WAIT_SECONDS, settled=False
+            ):
+                # The attempt before this one may have worked although its answer was lost.
+                if not retry or not await self._removal_landed(chat_id, user_id, None, datetime.now(timezone.utc)):
+                    await self._ban_failed_verification(chat_id, user_id)
         except Exception:
             # Keep the claimed state and all used attempts durably. The maintenance
             # worker can acquire this job again after its two-minute lease expires.
@@ -344,30 +463,47 @@ class OnboardingService:
 
     async def start_direct_join(self, joined: DirectJoinInput) -> PendingJoin:
         """Handle ordinary joins where Telegram did not create a join-request update."""
+        # Every confirmed join lands here, including approved requests and known members
+        # who return, so a rejoin restarts the seniority used by lotteries.
+        self.repository.record_member_join(joined.chat_id, joined.user_id, joined.joined_at)
+        if await self._join_is_outdated(joined):
+            logger.info("onboarding.outdated_join_ignored chat_id=%s user_id=%s", joined.chat_id, joined.user_id)
+            return PendingJoin(
+                self.repository.onboarding_state(joined.chat_id, joined.user_id) or OnboardingState.DECLINED, None
+            )
         if self.repository.departure_blocks_join(joined.chat_id, joined.user_id, datetime.now(timezone.utc).isoformat()):
             return PendingJoin(self.repository.onboarding_state(joined.chat_id, joined.user_id) or OnboardingState.DECLINED, None)
+        if await self._rejection_blocks_join(joined.chat_id, joined.user_id):
+            return PendingJoin(OnboardingState.DECLINED, None)
         existing_state = self.repository.onboarding_state(joined.chat_id, joined.user_id)
-        manually_approved = False
         if existing_state is OnboardingState.VERIFICATION_PENDING:
             # An administrator can approve the Telegram join request without ever opening
             # our Mini App. The new-member update is the signal to retire that first-stage
             # deadline, then begin the required in-group second stage with a fresh deadline.
-            if self.repository.mark_join_request_manually_approved(
+            approved = self.repository.mark_join_request_manually_approved(
                 joined.chat_id, joined.user_id, joined.joined_at.isoformat()
-            ):
+            )
+            if approved is not None:
                 logger.info(
                     "onboarding.join_request_manually_approved chat_id=%s user_id=%s",
                     joined.chat_id,
                     joined.user_id,
                 )
-                existing_state = OnboardingState.PENDING_FIRST_MESSAGE
-                manually_approved = True
                 await self._send_manual_join_welcome(joined.chat_id, joined.user_id)
+                if self.repository.owed_admission(joined.chat_id, joined.user_id) != approved:
+                    # Left meanwhile, or the second report of this join has started the question.
+                    return PendingJoin(
+                        self.repository.onboarding_state(joined.chat_id, joined.user_id)
+                        or OnboardingState.DECLINED, None,
+                    )
+            existing_state = self.repository.onboarding_state(joined.chat_id, joined.user_id)
+        # Admitted, but the second stage never began: cut off, or its own handler is still waiting.
+        owed = self.repository.owed_admission(joined.chat_id, joined.user_id)
         if existing_state is not None and existing_state in {
             OnboardingState.SECONDARY_VERIFICATION_PENDING,
             OnboardingState.PENDING_FIRST_MESSAGE,
             OnboardingState.OBSERVING,
-        } and not manually_approved:
+        } and owed is None:
             logger.info(
                 "onboarding.direct_join_known_member chat_id=%s user_id=%s state=%s",
                 joined.chat_id,
@@ -386,7 +522,10 @@ class OnboardingService:
             username=joined.username,
             verification_flow="direct_join",
             started_at=joined.joined_at,
+            joined_at=joined.joined_at,
             display_name=joined.display_name,
+            admission=owed,
+            reported_join=True,
         )
 
     async def resume_pending_direct_join_challenges(self, allowed_group_ids: frozenset[int]) -> int:
@@ -402,6 +541,7 @@ class OnboardingService:
                     username=username,
                     verification_flow="direct_join",
                     started_at=datetime.now(timezone.utc),
+                    joined_at=self.repository.member_joined_after(chat_id, user_id, FOREVER.isoformat()),
                 )
             except Exception:
                 logger.exception(
@@ -420,10 +560,10 @@ class OnboardingService:
         return (now - timedelta(minutes=self.UNDELIVERED_CHALLENGE_GRACE_MINUTES)).isoformat()
 
     async def resume_undelivered_group_challenges(self, allowed_group_ids: frozenset[int]) -> int:
-        """Retry active second-stage checks that have no Telegram prompt message."""
-        resumed = 0
+        """Retry active second-stage checks that have no Telegram prompt message, or never began."""
         now = datetime.now(timezone.utc)
         retry_before = (now - timedelta(minutes=2)).isoformat()
+        resumed = await self._start_owed_challenges(retry_before, allowed_group_ids)
         for chat_id, user_id, username, verification_flow in self.repository.undelivered_group_challenges(
             retry_before, self._undelivered_challenge_deadline(now)
         ):
@@ -452,6 +592,66 @@ class OnboardingService:
             logger.info("onboarding.undelivered_group_challenges_resumed count=%s", resumed)
         return resumed
 
+    async def _start_owed_challenges(self, before: str, allowed_group_ids: frozenset[int]) -> int:
+        """Finish admissions that were cut off between the first and the second stage."""
+        started = 0
+        for owed in self.repository.owed_challenges(before, allowed_group_ids):
+            claimed_at = datetime.now(timezone.utc)
+            if not self.repository.claim_owed_challenge(owed, claimed_at.isoformat()):
+                continue
+            try:
+                if not await self._was_admitted(owed):
+                    if self.repository.drop_owed_challenge(owed):
+                        logger.info(
+                            "onboarding.admission_dropped chat_id=%s user_id=%s", owed.chat_id, owed.user_id
+                        )
+                    continue
+                if not self._is_owed(owed):
+                    continue
+                if self.repository.is_user_blocked(owed.user_id):
+                    await self.gateway.ban_member(owed.chat_id, owed.user_id)
+                    _ = self.repository.drop_owed_challenge(owed)
+                    continue
+                if not owed.is_approving and owed.member_since is not None:
+                    _ = self.repository.confirm_same_second_rejoin(owed.chat_id, owed.user_id, owed.member_since)
+                outcome = await self._start_group_challenge(
+                    chat_id=owed.chat_id, user_id=owed.user_id, username=owed.username,
+                    verification_flow=owed.verification_flow, started_at=claimed_at,
+                    joined_at=owed.member_since, admission=owed.admission,
+                )
+            except Exception:
+                logger.exception(
+                    "onboarding.owed_challenge_failed chat_id=%s user_id=%s", owed.chat_id, owed.user_id
+                )
+                continue
+            started += outcome.callback_data is not None
+        return started
+
+    def _is_owed(self, owed: OwedChallenge) -> bool:
+        """Still this very admission: the member may have left, or applied again, during a request."""
+        return self.repository.owed_admission(owed.chat_id, owed.user_id) == owed.admission
+
+    async def _was_admitted(self, owed: OwedChallenge) -> bool:
+        """Whether the member is in the group. An approval that may never have been sent is sent again.
+
+        Raises if Telegram cannot say: an unknown result is neither a join nor a refusal.
+        """
+        chat_id, user_id = owed.chat_id, owed.user_id
+        if not await self._left_the_group(chat_id, user_id):
+            return True
+        # An approval has no reference to one application: it would accept a newer one unchecked.
+        if not owed.is_approving or not self._is_owed(owed) or self.repository.is_user_blocked(user_id):
+            return False
+        try:
+            await self.gateway.approve_join_request(chat_id, user_id)
+        except Exception as error:
+            if self._is_already_group_member_error(error):
+                return True
+            if self._is_terminal_expiry_error(error):  # no such request, unless it was approved just now
+                return not await self._left_the_group(chat_id, user_id)
+            raise
+        return True
+
     async def _start_group_challenge(
         self,
         *,
@@ -463,6 +663,9 @@ class OnboardingService:
         only_if_undelivered: bool = False,
         retry_before: str | None = None,
         display_name: str | None = None,
+        joined_at: datetime | None = None,
+        admission: str | None = None,
+        reported_join: bool = False,
     ) -> PendingJoin:
         prompt, options, answer_index, token = self._new_group_question()
         expires_at = started_at + timedelta(minutes=self.secondary_verification_ttl_minutes)
@@ -477,6 +680,9 @@ class OnboardingService:
             verification_flow=verification_flow,
             only_if_undelivered=only_if_undelivered,
             retry_before=retry_before,
+            joined_at=joined_at,
+            admission=admission,
+            reported_join=reported_join,
         )
         if not created:
             state = self.repository.onboarding_state(chat_id, user_id) or OnboardingState.DECLINED
@@ -492,7 +698,19 @@ class OnboardingService:
         if snapshot.attempts > 0 and not recovering:
             raise RuntimeError("answered challenge recovery is missing its paused answer budget")
         choices = self._group_choices(options, token)
-        await self.gateway.restrict_member(chat_id, user_id, minutes=60 * 24 * 365)
+        # Shared with every chat mute and unmute, so neither can overwrite the other. An earlier
+        # request with an unknown outcome is not waited for: an unverified member must not speak
+        # meanwhile, and the release later checks what is really in force.
+        async with self._members.member_lock(
+            chat_id, user_id, wait_seconds=self.MEMBER_LOCK_WAIT_SECONDS, settled=False
+        ) as lock:
+            self._members.confirm(lock)
+            held = await self._hold_until_verified(
+                lock, chat_id, user_id, self._token_hash(token), retry=only_if_undelivered
+            )
+        if not held or self._open_challenge(chat_id, user_id, self._token_hash(token)) is None:
+            # Settled meanwhile, or not in the group; then the normal timeout ends it.
+            return PendingJoin(self.repository.onboarding_state(chat_id, user_id) or OnboardingState.DECLINED, None)
         if display_name is None:
             # Join requests already recorded the applicant's name; avoid an extra API call.
             display_name = self.repository.latest_join_request_display_name(chat_id, user_id)
@@ -560,8 +778,153 @@ class OnboardingService:
         )
         return PendingJoin(OnboardingState.SECONDARY_VERIFICATION_PENDING, token)
 
+    def _open_challenge(self, chat_id: int, user_id: int, token_hash: str) -> GroupChallengeSnapshot | None:
+        """The challenge as long as it is this one and still open: anything can happen while waiting."""
+        snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
+        if (
+            snapshot is None or snapshot.token_hash != token_hash
+            or snapshot.state is not OnboardingState.SECONDARY_VERIFICATION_PENDING
+        ):
+            return None
+        return snapshot
+
+    async def _hold_until_verified(
+        self, lock: MemberLock, chat_id: int, user_id: int, token_hash: str, *, retry: bool,
+    ) -> bool:
+        """See that an unverified member cannot speak; False if there is nobody to ask any more.
+
+        A mute that is already in force makes way for ours, which has no end, and is remembered so
+        that passing the question puts it back. An answer from Telegram that a report of a change
+        may have overtaken is not used; if that never ends, what was in force counts as unknown.
+
+        A retry looks first: a restriction that was in force before is never set again, so whatever
+        an administrator made of it stays. Raises, changing nothing, if Telegram cannot say.
+        """
+        give_up_at = asyncio.get_running_loop().time() + self.PRIOR_MUTE_LOOKUP_SECONDS
+        for _ in range(self.HOLD_LOOKUPS):
+            before = self._open_challenge(chat_id, user_id, token_hash)
+            if before is None:
+                return False
+            looked_at = datetime.now(timezone.utc)
+            restriction, until = None, None
+            if retry:
+                restriction, until = await self._lookup_restriction(chat_id, user_id, before, looked_at)
+                prior = self._as_prior(until, before)
+            else:
+                try:
+                    prior = await self._prior_mute(chat_id, user_id, before, give_up_at)
+                except LookupError:
+                    restriction, prior = "banned", None
+            self._members.confirm(lock)
+            current = self._open_challenge(chat_id, user_id, token_hash)
+            if current is None or restriction == "banned":  # a restriction could undo the ban
+                return False
+            if current.changes != before.changes:
+                continue
+            if retry:
+                kept = await self._kept_on_retry(chat_id, user_id, token_hash, current, restriction, until, prior)
+                if kept is not None:
+                    return kept
+            elif current.changes and prior == FOREVER.isoformat():
+                logger.warning("onboarding.other_restriction_used chat_id=%s user_id=%s", chat_id, user_id)
+                return True  # set by somebody else since the member joined, and just as strict
+            if self.repository.record_verification_hold(
+                chat_id, user_id, token_hash, FOREVER.isoformat(), looked_at.isoformat(),
+                prior_mute=prior, changes=current.changes,
+            ):
+                await self._set_hold(lock, chat_id, user_id, token_hash)
+                return True
+        last = self._open_challenge(chat_id, user_id, token_hash)
+        if last is None:
+            return False
+        if last.was_held:
+            return True
+        if not self.repository.record_verification_hold(
+            chat_id, user_id, token_hash, FOREVER.isoformat(), datetime.now(timezone.utc).isoformat(),
+            prior_mute=PRIOR_MUTE_UNKNOWN,
+        ):
+            return False
+        await self._set_hold(lock, chat_id, user_id, token_hash)
+        return True
+
+    async def _kept_on_retry(
+        self, chat_id: int, user_id: int, token_hash: str, current: GroupChallengeSnapshot,
+        restriction: str | None, until: datetime | None, prior: str | None,
+    ) -> bool | None:
+        """What a retry makes of the restriction it found; None if the member still has to be held."""
+        if restriction == "verification":
+            if current.held_until is None:  # from before the expiry was stored
+                _ = self.repository.record_verification_hold(
+                    chat_id, user_id, token_hash, until.isoformat() if until else None
+                )
+            self._members.end_write(chat_id, user_id, VERIFICATION_HOLD)
+            self.repository.confirm_verification_hold(chat_id, user_id, token_hash)
+            return True
+        if current.was_held:
+            logger.warning("onboarding.changed_hold_kept chat_id=%s user_id=%s", chat_id, user_id)
+            return restriction != "none" or not await self._left_the_group(chat_id, user_id)
+        # Ours never took effect, so the member must still be held, unless somebody else has since
+        # set a restriction that already does that for longer than the question can stay open.
+        known = current.prior_mute in {PRIOR_MUTE_UNKNOWN, prior}
+        if restriction == "other" and until is not None and (current.hold_replaced or not known) and (
+            until == FOREVER
+            or until > datetime.now(timezone.utc)
+            + timedelta(minutes=self.secondary_verification_ttl_minutes) + self.HOLD_SAFETY_MARGIN
+        ):
+            logger.warning("onboarding.other_restriction_used chat_id=%s user_id=%s", chat_id, user_id)
+            return True
+        return None
+
+    async def _set_hold(self, lock: MemberLock, chat_id: int, user_id: int, token_hash: str) -> None:
+        self._members.begin_write(lock, VERIFICATION_HOLD)
+        try:
+            await self.gateway.restrict_until_verified(chat_id, user_id)
+        except Exception as error:
+            if not is_unknown_outcome(error):
+                self._members.end_write(chat_id, user_id, VERIFICATION_HOLD)
+                self.repository.forget_refused_hold(chat_id, user_id, token_hash)
+            raise
+        self._members.end_write(chat_id, user_id, VERIFICATION_HOLD)
+        self.repository.confirm_verification_hold(chat_id, user_id, token_hash)
+        if self._open_challenge(chat_id, user_id, token_hash) is None:
+            self.repository.remember_left_hold(chat_id, user_id)
+
+    async def _prior_mute(
+        self, chat_id: int, user_id: int, current: GroupChallengeSnapshot, give_up_at: float
+    ) -> str | None:
+        """The end of the mute that is about to be replaced. Raises LookupError for a banned member."""
+        try:
+            async with asyncio.timeout_at(give_up_at):
+                until = await self.gateway.active_mute_until(chat_id, user_id)
+        except LookupError:
+            raise
+        except Exception as error:
+            if self._is_absent_member_lookup_error(error):
+                return None
+            logger.warning("onboarding.prior_mute_unknown chat_id=%s user_id=%s", chat_id, user_id, exc_info=True)
+            return PRIOR_MUTE_UNKNOWN
+        return self._as_prior(until, current)
+
+    @staticmethod
+    def _is_left_hold(until: datetime | None, current: GroupChallengeSnapshot) -> bool:
+        return until is not None and current.left_hold is not None and same_expiry(
+            until, datetime.fromisoformat(current.left_hold)
+        )
+
+    def _as_prior(self, until: datetime | None, current: GroupChallengeSnapshot) -> str | None:
+        """Our own restriction from an earlier membership is no mute; what that one replaced is."""
+        if self._is_left_hold(until, current):
+            return current.prior_mute
+        return None if until is None else until.astimezone(timezone.utc).isoformat()
+
+    def note_restriction_changed(self, chat_id: int, user_id: int, changed_at: datetime) -> None:
+        """Telegram reported that somebody else changed the restriction of this member."""
+        if self.repository.mark_verification_hold_replaced(chat_id, user_id, changed_at):
+            logger.warning("onboarding.hold_replaced chat_id=%s user_id=%s", chat_id, user_id)
+
     async def verify_token(self, token: str, telegram_user_id: int) -> JoinVerificationOutcome:
-        now = datetime.now(timezone.utc).isoformat()
+        consumed_at = datetime.now(timezone.utc)
+        now = consumed_at.isoformat()
         token_hash = self._token_hash(token)
         joined = self.repository.consume_verification(token_hash, telegram_user_id, now)
         if joined is None:
@@ -619,21 +982,25 @@ class OnboardingService:
             if not already_joined:
                 logger.exception("onboarding.approval_failed chat_id=%s user_id=%s", chat_id, user_id)
                 retry_expiry = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
-                self.repository.reset_verification_after_approval_failure(
+                if self.repository.reset_verification_after_approval_failure(
                     chat_id, user_id, token_hash, retry_expiry, now
-                )
-                return JoinVerificationOutcome(
-                    False,
-                    OnboardingState.VERIFICATION_PENDING,
-                    "自动放行失败，请重新申请入群",
-                )
+                ):
+                    return JoinVerificationOutcome(
+                        False,
+                        OnboardingState.VERIFICATION_PENDING,
+                        "自动放行失败，请重新申请入群",
+                    )
+                # Only the answer was lost: the member has been seen joining since. Or the member
+                # has applied again, which this answer says nothing about.
         try:
-            _ = await self._start_group_challenge(
+            pending = await self._start_group_challenge(
                 chat_id=chat_id,
                 user_id=user_id,
                 username=self.repository.onboarding_username(chat_id, user_id),
                 verification_flow=verification_flow,
                 started_at=datetime.now(timezone.utc),
+                joined_at=consumed_at.replace(microsecond=0),
+                admission=approving_admission(token_hash),
             )
         except Exception:
             logger.exception("onboarding.group_challenge_start_failed chat_id=%s user_id=%s", chat_id, user_id)
@@ -642,6 +1009,15 @@ class OnboardingService:
                 OnboardingState.SECONDARY_VERIFICATION_PENDING,
                 "已完成第一阶段验证，请在群内等待二次验证题目。",
             )
+        if pending.callback_data is None and (
+            self.repository.challenge_owed(chat_id, user_id)  # a newer admission's
+            or pending.state not in {
+                OnboardingState.SECONDARY_VERIFICATION_PENDING,
+                OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING,
+            }
+        ):
+            logger.info("onboarding.admission_superseded chat_id=%s user_id=%s", chat_id, user_id)
+            return JoinVerificationOutcome(False, pending.state, self.STALE_INITIAL_VERIFICATION_TEXT)
         return JoinVerificationOutcome(
             True,
             OnboardingState.SECONDARY_VERIFICATION_PENDING,
@@ -723,6 +1099,429 @@ class OnboardingService:
             for index, option in enumerate(options)
         )
 
+    async def _restriction(
+        self, chat_id: int, user_id: int, hold: GroupChallengeSnapshot | None, decided_at: datetime
+    ) -> Literal["verification", "none", "other", "banned"]:
+        return (await self._lookup_restriction(chat_id, user_id, hold, decided_at))[0]
+
+    async def _lookup_restriction(
+        self, chat_id: int, user_id: int, hold: GroupChallengeSnapshot | None, decided_at: datetime
+    ) -> tuple[Literal["verification", "none", "other", "banned"], datetime | None]:
+        """Whose restriction the member is under right now, and its end.
+
+        Telegram does not say who set it. It is taken for ours if it ends as ours does (never, or on
+        the stored date for older challenges) and nobody else was reported changing it.
+
+        Raises if Telegram cannot say. An administrator acting between this answer and the
+        request that follows cannot be detected; the Bot API has no conditional update.
+        """
+        try:
+            until = await self.gateway.active_mute_until(chat_id, user_id)
+        except LookupError:  # banned
+            return "banned", None
+        except Exception as error:
+            if self._is_absent_member_lookup_error(error):
+                return "none", None
+            raise
+        if until is None:
+            return "none", None
+        # Read after the lookup: the report may have come in meanwhile.
+        latest_hold = self.repository.group_challenge_snapshot(chat_id, user_id)
+        if latest_hold is not None and latest_hold.hold_replaced:
+            return "other", until
+        if hold is not None and hold.held_until is not None:
+            ours = same_expiry(until, datetime.fromisoformat(hold.held_until))
+            return "verification" if ours else "other", until
+        # Challenges from before the expiry was stored: they were set shortly before the decision.
+        latest = decided_at + timedelta(days=self.VERIFICATION_HOLD_DAYS)
+        ours = latest - timedelta(hours=1) <= until <= latest or same_expiry(until, latest)
+        return "verification" if ours else "other", until
+
+    async def _release_verified(
+        self, chat_id: int, user_id: int, token_hash: str, decided_at: datetime
+    ) -> Literal["released", "kept", "unclear", "finished", "stale"]:
+        """Lift exactly the verification restriction; "kept" if something else governs the member.
+
+        A mute it had replaced is put back with its own end. "unclear" if Telegram could not say
+        then whether there was one: an administrator has to decide. "finished" if another caller
+        already settled this pass and shows its result; "stale" if the membership is over.
+
+        ``decided_at`` is when the challenge was first passed, however often this is retried.
+        Raises MemberBusyError while an outcome is not known yet. The pass itself stands
+        whatever is raised, and the background tries again.
+        """
+        async with self._members.member_lock(
+            chat_id, user_id, wait_seconds=self.MEMBER_LOCK_WAIT_SECONDS, own=VERIFICATION_RELEASE
+        ) as lock:
+            self._members.confirm(lock)
+            current = self._passed_challenge(chat_id, user_id, token_hash)
+            if isinstance(current, str):
+                return current
+            later = self._members.later_mute(chat_id, user_id, decided_at)
+            if later is not None and later.status == "muted":
+                return "kept"  # it already replaced this restriction and ends on its own
+            if later is not None and self._members.may_still_land(later):
+                raise MemberBusyError  # its outcome is not known yet
+            restriction = await self._restriction(chat_id, user_id, current, decided_at)
+            self._members.confirm(lock)
+            latest = self._passed_challenge(chat_id, user_id, token_hash)
+            if isinstance(latest, str):  # the member left or was removed during the lookup
+                return latest
+            if restriction == "none":
+                self._members.end_write(chat_id, user_id, VERIFICATION_RELEASE)
+                return "released"
+            if restriction in {"other", "banned"}:
+                logger.warning("onboarding.other_restriction_kept chat_id=%s user_id=%s", chat_id, user_id)
+                return "kept"
+            if self._members.is_pending(chat_id, user_id, VERIFICATION_RELEASE):
+                raise MemberBusyError  # an earlier release may still arrive
+            if current.prior_mute == PRIOR_MUTE_UNKNOWN:
+                logger.warning("onboarding.unclear_hold_kept chat_id=%s user_id=%s", chat_id, user_id)
+                return "unclear"
+            prior = None if current.prior_mute is None else datetime.fromisoformat(current.prior_mute)
+            if prior == FOREVER:
+                return "kept"  # exactly what is in force now
+            now = datetime.now(timezone.utc)
+            if prior is not None and prior <= now:
+                prior = None
+            if prior is not None and prior < now + self.MIN_RESTORED_MUTE:
+                raise MemberBusyError  # too short to be set again; lifted once it is over
+            self._members.confirm(lock)
+            self._members.begin_write(lock, VERIFICATION_RELEASE)
+            try:
+                if prior is None:
+                    await self.gateway.release_member(chat_id, user_id)
+                else:
+                    await self.gateway.restore_mute(chat_id, user_id, prior)
+            except Exception as error:
+                if is_unknown_outcome(error) and not await self._release_landed(
+                    chat_id, user_id, current, decided_at, "none" if prior is None else "other"
+                ):
+                    raise MemberBusyError from error
+                self._members.end_write(chat_id, user_id, VERIFICATION_RELEASE)
+                if not is_unknown_outcome(error):
+                    raise
+            else:
+                self._members.end_write(chat_id, user_id, VERIFICATION_RELEASE)
+            self.repository.forget_left_hold(chat_id, user_id)
+        return "released" if prior is None else "kept"
+
+    def _passed_challenge(
+        self, chat_id: int, user_id: int, token_hash: str
+    ) -> GroupChallengeSnapshot | Literal["finished", "stale"]:
+        """The passed challenge as long as it is this one and its member still waits for the release."""
+        current = self.repository.group_challenge_snapshot(chat_id, user_id)
+        if current is None or current.state not in {
+            OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING
+        }:
+            return "stale"
+        if current.token_hash is None:
+            return "finished"
+        return current if current.token_hash == token_hash else "stale"
+
+    async def _release_landed(
+        self, chat_id: int, user_id: int, hold: GroupChallengeSnapshot | None, decided_at: datetime,
+        expected: Literal["none", "other"],
+    ) -> bool:
+        try:
+            return await self._restriction(chat_id, user_id, hold, decided_at) == expected
+        except Exception:
+            logger.warning("onboarding.release_lookup_failed chat_id=%s user_id=%s", chat_id, user_id, exc_info=True)
+            return False
+
+    async def _remove_rejected(
+        self, chat_id: int, user_id: int, token_hash: str | None, decided_at: datetime
+    ) -> Literal["removed", "kept", "stale"]:
+        """Remove a rejected member once; "kept" if their restriction was changed by somebody else.
+
+        Raises MemberBusyError while an outcome is not known yet. The rejection itself stands
+        whatever is raised, the question never opens again, and the background tries again.
+        """
+        async with self._members.member_lock(
+            chat_id, user_id, wait_seconds=self.MEMBER_LOCK_WAIT_SECONDS, own=VERIFICATION_BAN
+        ) as lock:
+            self._members.confirm(lock)
+            current = self.repository.group_challenge_snapshot(chat_id, user_id)
+            if (
+                current is None or current.state is not OnboardingState.DECLINED
+                or current.token_hash != token_hash
+            ):
+                return "stale"  # finished meanwhile, or the member is in a newer verification
+            restriction = await self._restriction(chat_id, user_id, current, decided_at)
+            if restriction == "banned":
+                self._members.end_write(chat_id, user_id, VERIFICATION_BAN)
+                return "removed"
+            if self._members.is_pending(chat_id, user_id, VERIFICATION_BAN):
+                raise MemberBusyError  # an earlier removal may still arrive
+            if restriction != "verification" and not current.was_held:
+                # The restriction never took effect, so its absence says nothing about an
+                # administrator, and an unverified member must not stay. But if an earlier removal
+                # may have worked and was undone since, being outside the group is enough.
+                if self._members.was_sent(chat_id, user_id, VERIFICATION_BAN) and await self._left_the_group(
+                    chat_id, user_id
+                ):
+                    self._members.end_write(chat_id, user_id, VERIFICATION_BAN)
+                    return "kept"
+            elif restriction != "verification":
+                self._members.end_write(chat_id, user_id, VERIFICATION_BAN)
+                logger.warning("onboarding.rejected_member_kept chat_id=%s user_id=%s", chat_id, user_id)
+                return "kept"
+            self._members.confirm(lock)
+            self._members.begin_write(lock, VERIFICATION_BAN)
+            try:
+                await self._ban_failed_verification(chat_id, user_id)
+            except Exception as error:
+                if is_unknown_outcome(error) and not await self._removal_landed(
+                    chat_id, user_id, current, decided_at
+                ):
+                    raise MemberBusyError from error
+                self._members.end_write(chat_id, user_id, VERIFICATION_BAN)
+                # An account that no longer exists has nothing left to remove.
+                if not is_unknown_outcome(error) and not self._is_terminal_expiry_error(error):
+                    raise
+            else:
+                self._members.end_write(chat_id, user_id, VERIFICATION_BAN)
+        return "removed"
+
+    async def _removal_landed(
+        self, chat_id: int, user_id: int, hold: GroupChallengeSnapshot | None, decided_at: datetime
+    ) -> bool:
+        try:
+            return await self._restriction(chat_id, user_id, hold, decided_at) == "banned"
+        except Exception:
+            logger.warning("onboarding.removal_lookup_failed chat_id=%s user_id=%s", chat_id, user_id, exc_info=True)
+            return False
+
+    async def _settle_rejection(
+        self, decision: GroupChallengeDecision
+    ) -> Literal["removed", "kept", "stale"]:
+        """Remove the member, then close the challenge and its card. Raises if that is not certain yet."""
+        chat_id, user_id = decision.chat_id, decision.user_id
+        outcome = await self._remove_rejected(
+            chat_id, user_id, decision.token_hash, datetime.fromisoformat(decision.decided_at)
+        )
+        if outcome == "stale":
+            return outcome
+        if not self.repository.finalize_group_challenge(
+            chat_id, user_id, datetime.now(timezone.utc).isoformat(), decision.token_hash
+        ):
+            return outcome  # its card is no longer ours
+        await self._replace_group_challenge_message(
+            chat_id, decision.message_id, user_id,
+            self.group_challenge_failure_text if outcome == "removed" else self.GROUP_CHALLENGE_FAILURE_SKIPPED_TEXT,
+            delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+        )
+        return outcome
+
+    async def _try_to_settle(
+        self, decision: GroupChallengeDecision
+    ) -> Literal["removed", "kept", "stale", "unfinished"]:
+        """Carry out a rejection that is already stored; whatever fails is left to the background."""
+        try:
+            return await self._settle_rejection(decision)
+        except MemberBusyError:
+            logger.warning(
+                "onboarding.rejection_unconfirmed chat_id=%s user_id=%s", decision.chat_id, decision.user_id
+            )
+        except Exception:
+            logger.exception(
+                "onboarding.group_challenge_ban_failed chat_id=%s user_id=%s", decision.chat_id, decision.user_id
+            )
+        return "unfinished"
+
+    async def _reject(
+        self, decision: GroupChallengeDecision, removed_reason: str
+    ) -> JoinVerificationOutcome:
+        outcome = await self._try_to_settle(decision)
+        if outcome == "stale":
+            return self._stale_challenge(decision.chat_id, decision.user_id)
+        reason = {
+            "removed": removed_reason, "kept": self.REJECTION_KEPT_TEXT, "unfinished": self.REJECTION_PENDING_TEXT,
+        }[outcome]
+        return JoinVerificationOutcome(False, OnboardingState.DECLINED, reason)
+
+    async def _left_the_group(self, chat_id: int, user_id: int) -> bool:
+        try:
+            return not await self.gateway.is_group_member(chat_id, user_id)
+        except Exception as error:
+            if self._is_absent_member_lookup_error(error):
+                return True
+            raise
+
+    async def _rejection_blocks_join(self, chat_id: int, user_id: int) -> bool:
+        """Finish an open rejection first, so that joining again cannot replace it with a new question.
+
+        Raises if it cannot be finished yet.
+        """
+        decision = self.repository.unfinished_rejection(chat_id=chat_id, user_id=user_id)
+        # "kept" means the restriction is gone or was replaced, e.g. unbanned by an administrator.
+        return decision is not None and await self._settle_rejection(decision) == "removed"
+
+    async def resume_unfinished_group_decisions(self, allowed_group_ids: frozenset[int]) -> int:
+        """Release or remove members whose settled challenge was cut off, e.g. by a restart."""
+        finished = 0
+        now = datetime.now(timezone.utc)
+        before = now - timedelta(seconds=self.UNFINISHED_DECISION_SECONDS)
+        for decision in self.repository.unfinished_group_decisions(
+            before.isoformat(), now.isoformat(), allowed_group_ids
+        ):
+            try:
+                finished += await self._finish_decision(decision)
+            except MemberBusyError:
+                logger.info(
+                    "onboarding.group_decision_waiting chat_id=%s user_id=%s", decision.chat_id, decision.user_id
+                )
+                self.repository.defer_group_decision(decision, datetime.now(timezone.utc).isoformat(), None)
+            except Exception:
+                # Waiting as long again as it has already taken doubles the pause, up to an hour.
+                failed_at = datetime.now(timezone.utc)
+                pause = min(
+                    max(failed_at - datetime.fromisoformat(decision.decided_at), timedelta(minutes=1)),
+                    timedelta(hours=1),
+                )
+                logger.exception(
+                    "onboarding.group_decision_resume_failed chat_id=%s user_id=%s retry_seconds=%s",
+                    decision.chat_id, decision.user_id, int(pause.total_seconds()),
+                )
+                self.repository.defer_group_decision(
+                    decision, failed_at.isoformat(), (failed_at + pause).isoformat()
+                )
+        for chat_id, user_id, due_at, attempts in self.repository.due_verification_reviews(
+            datetime.now(timezone.utc).isoformat(), allowed_group_ids
+        ):
+            await self._deliver_review(chat_id, user_id, due_at, attempts, recheck=True)
+        if finished:
+            logger.info("onboarding.group_decisions_resumed count=%s", finished)
+        return finished
+
+    async def _finish_decision(self, decision: GroupChallengeDecision) -> bool:
+        chat_id, user_id = decision.chat_id, decision.user_id
+        decided_at = datetime.fromisoformat(decision.decided_at)
+        if decision.approved:
+            assert decision.token_hash is not None
+            outcome = await self._release_verified(chat_id, user_id, decision.token_hash, decided_at)
+            if outcome == "stale" or outcome == "finished":
+                return False
+        else:
+            return await self._settle_rejection(decision) != "stale"
+        return await self._complete_pass(chat_id, user_id, decision.message_id, decision.token_hash, outcome)
+
+    async def _complete_pass(
+        self, chat_id: int, user_id: int, message_id: int | None, token_hash: str,
+        outcome: Literal["released", "kept", "unclear"],
+    ) -> bool:
+        """Close a passed challenge. An administrator's review is stored with that, then shown.
+
+        False, leaving the card alone, if this is not the current decision any more.
+        """
+        now = datetime.now(timezone.utc)
+        if outcome == "unclear":
+            due_at = (now + timedelta(seconds=self.UNFINISHED_DECISION_SECONDS)).isoformat()
+            if not self.repository.finalize_group_challenge(
+                chat_id, user_id, now.isoformat(), token_hash, review_at=due_at
+            ):
+                return False
+            await self._deliver_review(chat_id, user_id, due_at, 0, recheck=False)
+            return True
+        if not self.repository.finalize_group_challenge(chat_id, user_id, now.isoformat(), token_hash):
+            return False
+        await self._replace_group_challenge_message(
+            chat_id, message_id, user_id,
+            self.GROUP_CHALLENGE_WELCOME_TEXT if outcome == "released" else self.GROUP_CHALLENGE_KEPT_TEXT,
+            delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+        )
+        return True
+
+    async def _deliver_review(
+        self, chat_id: int, user_id: int, due_at: str, attempts: int, *, recheck: bool
+    ) -> None:
+        """Ask the administrators to check a kept restriction; only the message is ever repeated.
+
+        Tried again after 1, 2, 4… minutes, up to an hour, until it arrived or nobody needs it.
+        """
+        pause = min(self.UNFINISHED_DECISION_SECONDS * (1 << min(attempts, 10)), 3600)
+        next_at = (datetime.now(timezone.utc) + timedelta(seconds=pause)).isoformat()
+        if not self.repository.move_verification_review(chat_id, user_id, due_at, next_at):
+            return
+        snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
+        message_id = snapshot.message_id if snapshot else None
+        try:
+            async with asyncio.timeout(self.REVIEW_TIMEOUT_SECONDS):
+                if recheck and not await self._still_muted(chat_id, user_id):
+                    if self.repository.move_verification_review(chat_id, user_id, next_at, None):
+                        await self._close_review(chat_id, user_id, message_id)
+                    return
+                shown_in = await self._show_review(chat_id, user_id, message_id, next_at)
+                if shown_in is None:
+                    await self._close_review(chat_id, user_id, message_id)
+                    return
+                message_id = shown_in
+        except Exception:
+            logger.exception(
+                "onboarding.review_notice_failed chat_id=%s user_id=%s retry_seconds=%s", chat_id, user_id, pause
+            )
+            return
+        if self.repository.move_verification_review(chat_id, user_id, next_at, None, message_id):
+            _ = self.repository.cancel_message_deletion(chat_id, message_id)
+        else:  # settled while it was sent
+            self.repository.schedule_message_deletion(
+                chat_id, message_id,
+                (datetime.now(timezone.utc) + timedelta(seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS)).isoformat(),
+            )
+
+    async def _close_review(self, chat_id: int, user_id: int, message_id: int | None) -> None:
+        """Nothing is left to check, so the card says only that the member passed.
+
+        Unless the member left meanwhile, or is verified anew: then the card is not this one's.
+        """
+        current = self.repository.group_challenge_snapshot(chat_id, user_id)
+        if (
+            current is not None and current.token_hash is None and current.message_id == message_id
+            and current.state in {OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING}
+        ):
+            await self._replace_group_challenge_message(
+                chat_id, message_id, user_id, self.GROUP_CHALLENGE_WELCOME_TEXT,
+                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+            )
+
+    async def _still_muted(self, chat_id: int, user_id: int) -> bool:
+        try:
+            return await self.gateway.active_mute_until(chat_id, user_id) is not None
+        except LookupError:  # banned since
+            return False
+        except Exception:
+            return True  # better one message too many
+
+    async def _show_review(
+        self, chat_id: int, user_id: int, message_id: int | None, claim: str
+    ) -> int | None:
+        """Turn the question into the review, or post it if that message is gone. Returns its message.
+
+        None, showing nothing, once an administrator has dealt with it or the member is gone.
+        """
+        username = self.repository.onboarding_username(chat_id, user_id)
+        if not self.repository.review_is_claimed(chat_id, user_id, claim):
+            return None
+        if message_id is not None:
+            try:
+                await self.gateway.replace_group_verification_message(
+                    chat_id, message_id, user_id, username, self.GROUP_CHALLENGE_UNCLEAR_TEXT, None, None
+                )
+                return message_id
+            except Exception as error:
+                detail = str(error).lower()
+                if "message is not modified" in detail:
+                    return message_id  # an earlier attempt worked although its answer was lost
+                if not any(gone in detail for gone in (
+                    "message to edit not found", "message can't be edited", "message_id_invalid"
+                )):
+                    raise
+            if not self.repository.review_is_claimed(chat_id, user_id, claim):
+                return None
+        return await self.gateway.send_verification_review(
+            chat_id, user_id, username, self.GROUP_CHALLENGE_UNCLEAR_TEXT
+        )
+
     async def verify_group_challenge(
         self,
         callback_data: str,
@@ -741,65 +1540,69 @@ class OnboardingService:
         # A wrong answer switches to a new question, so eliminating options across
         # attempts does not help: random guessing passes 1 - (3/4)^3 ≈ 58%, not 75%.
         next_prompt, next_options, next_answer_index, next_token = self._new_group_question()
+        decided_at = datetime.now(timezone.utc)
         result = self.repository.resolve_group_challenge(
             self._token_hash(token),
             telegram_user_id,
             selected_index,
-            datetime.now(timezone.utc).isoformat(),
+            decided_at.isoformat(),
             next_token_hash=self._token_hash(next_token),
             next_answer_index=next_answer_index,
         )
         if result.chat_id is None:
+            # Pressed again after a pass that was cut off: finish it instead of refusing.
+            result = self.repository.passed_group_challenge(self._token_hash(token), telegram_user_id)
+        if result.chat_id is None and self.repository.unfinished_rejection(
+            token_hash=self._token_hash(token), user_id=telegram_user_id
+        ) is not None:
+            return JoinVerificationOutcome(False, OnboardingState.DECLINED, self.REJECTION_PENDING_TEXT)
+        if result.chat_id is None:
             return JoinVerificationOutcome(False, OnboardingState.DECLINED, "验证已过期或不属于当前账号")
         if result.accepted:
             try:
-                await self.gateway.release_member(result.chat_id, result.user_id or telegram_user_id)
+                outcome = await self._release_verified(
+                    result.chat_id, result.user_id or telegram_user_id, self._token_hash(token),
+                    datetime.fromisoformat(result.decided_at or decided_at.isoformat()),
+                )
+            except MemberBusyError:
+                # Already passed: the background finishes it, without another question or a deadline.
+                return JoinVerificationOutcome(
+                    True, OnboardingState.PENDING_FIRST_MESSAGE, "验证已通过，正在确认禁言状态，稍后会自动处理。"
+                )
             except Exception:
                 logger.exception(
                     "onboarding.group_challenge_release_failed chat_id=%s user_id=%s",
                     result.chat_id,
                     result.user_id,
                 )
-                self.repository.reopen_group_challenge(
-                    result.chat_id, result.user_id or telegram_user_id, datetime.now(timezone.utc).isoformat()
-                )
+                # Never back to an open question: its deadline would remove a member who passed.
                 return JoinVerificationOutcome(
-                    False, OnboardingState.SECONDARY_VERIFICATION_PENDING, "验证通过，但暂时无法解除禁言"
+                    True, OnboardingState.PENDING_FIRST_MESSAGE, "验证已通过，但暂时无法解除禁言，稍后会自动重试。"
                 )
-            self.repository.finalize_group_challenge(
-                result.chat_id, result.user_id or telegram_user_id, datetime.now(timezone.utc).isoformat()
-            )
-            await self._replace_group_challenge_message(
-                result.chat_id, result.message_id, result.user_id or telegram_user_id,
-                self.GROUP_CHALLENGE_WELCOME_TEXT,
-                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
+            if outcome == "finished":
+                return JoinVerificationOutcome(
+                    True, OnboardingState.PENDING_FIRST_MESSAGE, self.ALREADY_PASSED_TEXT
+                )
+            if outcome == "stale":
+                return self._stale_challenge(result.chat_id, result.user_id or telegram_user_id)
+            _ = await self._complete_pass(
+                result.chat_id, result.user_id or telegram_user_id, result.message_id, self._token_hash(token), outcome
             )
             return JoinVerificationOutcome(
-                True, OnboardingState.PENDING_FIRST_MESSAGE, "验证通过，已解除禁言。首次发言仍会经 AI 审核。"
+                True, OnboardingState.PENDING_FIRST_MESSAGE,
+                {
+                    "released": "验证通过，已解除禁言。首次发言仍会经 AI 审核。",
+                    "kept": "验证通过。你目前另有禁言，已保留，如有疑问请联系管理员。",
+                    "unclear": "验证通过。暂不确定你入群前是否已有禁言，需由管理员核实后解除，请联系管理员。",
+                }[outcome],
             )
         if result.terminal:
-            try:
-                await self._ban_failed_verification(result.chat_id, result.user_id or telegram_user_id)
-            except Exception:
-                logger.exception(
-                    "onboarding.group_challenge_ban_failed chat_id=%s user_id=%s",
-                    result.chat_id,
-                    result.user_id,
-                )
-                self.repository.reopen_group_challenge(
-                    result.chat_id, result.user_id or telegram_user_id, datetime.now(timezone.utc).isoformat()
-                )
-                return JoinVerificationOutcome(False, OnboardingState.DECLINED, "验证失败，移出群组时发生错误")
-            self.repository.finalize_group_challenge(
-                result.chat_id, result.user_id or telegram_user_id, datetime.now(timezone.utc).isoformat()
-            )
-            await self._replace_group_challenge_message(
-                result.chat_id, result.message_id, result.user_id or telegram_user_id,
-                self.group_challenge_failure_text,
-                delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
-            )
-            return JoinVerificationOutcome(
-                False, OnboardingState.DECLINED, f"三次回答错误，已{self.verification_ban_summary}"
+            return await self._reject(
+                GroupChallengeDecision(
+                    result.chat_id, result.user_id or telegram_user_id, result.message_id, False,
+                    self._token_hash(token), result.decided_at or decided_at.isoformat(),
+                ),
+                f"三次回答错误，已{self.verification_ban_summary}",
             )
         if result.message_id is not None:
             try:
@@ -853,56 +1656,73 @@ class OnboardingService:
             f"回答错误，已换一道新题，还可尝试 {result.attempts_left} 次。",
         )
 
+    def _stale_challenge(self, chat_id: int, user_id: int) -> JoinVerificationOutcome:
+        """A newer verification session took over, so this decision must not change anything."""
+        logger.info("onboarding.group_challenge_superseded chat_id=%s user_id=%s", chat_id, user_id)
+        state = self.repository.onboarding_state(chat_id, user_id) or OnboardingState.DECLINED
+        return JoinVerificationOutcome(False, state, "这次验证已失效，请以最新的验证消息为准。")
+
     async def resolve_group_challenge_by_admin(
         self, token: str, approved: bool, *, chat_id: int | None = None,
         callback_message_id: int | None = None,
     ) -> JoinVerificationOutcome:
         """A group administrator may settle an active second-stage verification."""
+        decided_at = datetime.now(timezone.utc)
         result = self.repository.resolve_group_challenge_by_admin(
-            self._token_hash(token), datetime.now(timezone.utc).isoformat(), approved, chat_id,
+            self._token_hash(token), decided_at.isoformat(), approved, chat_id,
             callback_message_id if chat_id is not None else None,
         )
+        if result.chat_id is None and approved:
+            result = self.repository.passed_group_challenge(self._token_hash(token), chat_id=chat_id)
+        if result.chat_id is None and self.repository.unfinished_rejection(
+            token_hash=self._token_hash(token), chat_id=chat_id
+        ) is not None:
+            return JoinVerificationOutcome(False, OnboardingState.DECLINED, self.REJECTION_PENDING_TEXT)
         if result.chat_id is None or result.user_id is None:
             return JoinVerificationOutcome(False, OnboardingState.DECLINED, "验证已过期或已处理")
+        if not approved:
+            return await self._reject(
+                GroupChallengeDecision(
+                    result.chat_id, result.user_id, result.message_id, False,
+                    self._token_hash(token), result.decided_at or decided_at.isoformat(),
+                ),
+                f"管理员已拒绝验证，已{self.verification_ban_summary}",
+            )
         try:
-            if approved:
-                await self.gateway.release_member(result.chat_id, result.user_id)
-                text = self.GROUP_CHALLENGE_WELCOME_TEXT
-                reason = "管理员已通过验证并解除禁言。"
-            else:
-                await self._ban_failed_verification(result.chat_id, result.user_id)
-                text = self.group_challenge_failure_text
-                reason = f"管理员已拒绝验证，已{self.verification_ban_summary}"
+            outcome = await self._release_verified(
+                result.chat_id, result.user_id, self._token_hash(token),
+                datetime.fromisoformat(result.decided_at or decided_at.isoformat()),
+            )
+            if outcome == "finished":
+                return JoinVerificationOutcome(
+                    True, OnboardingState.PENDING_FIRST_MESSAGE, self.ALREADY_PASSED_TEXT
+                )
+            if outcome == "stale":
+                return self._stale_challenge(result.chat_id, result.user_id)
+            reason = {
+                "released": "管理员已通过验证并解除禁言。",
+                "kept": "管理员已通过验证；该成员另有禁言，已保留，如需解除请在群成员管理中操作。",
+                "unclear": "管理员已通过验证；入群时未能查到该成员是否已有禁言，限制已保留，请核实后手动解除。",
+            }[outcome]
+        except MemberBusyError:
+            return JoinVerificationOutcome(
+                True, OnboardingState.PENDING_FIRST_MESSAGE,
+                "管理员已通过验证；该成员的禁言状态正在确认，稍后会自动处理。",
+            )
         except Exception:
             logger.exception(
-                "onboarding.group_challenge_admin_action_failed chat_id=%s user_id=%s approved=%s",
+                "onboarding.group_challenge_admin_release_failed chat_id=%s user_id=%s",
                 result.chat_id,
                 result.user_id,
-                approved,
-            )
-            self.repository.reopen_group_challenge(
-                result.chat_id, result.user_id, datetime.now(timezone.utc).isoformat()
             )
             return JoinVerificationOutcome(
-                False,
-                OnboardingState.SECONDARY_VERIFICATION_PENDING,
-                "Telegram 操作失败，验证已恢复为待处理状态，请重试或手动处理该成员。",
+                True, OnboardingState.PENDING_FIRST_MESSAGE,
+                "已记录通过，但暂时无法解除禁言，稍后会自动重试；也可在群成员管理中手动解除。",
             )
-        self.repository.finalize_group_challenge(
-            result.chat_id, result.user_id, datetime.now(timezone.utc).isoformat()
+        _ = await self._complete_pass(
+            result.chat_id, result.user_id, result.message_id, self._token_hash(token), outcome
         )
-        await self._replace_group_challenge_message(
-            result.chat_id,
-            result.message_id,
-            result.user_id,
-            text,
-            delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
-        )
-        return JoinVerificationOutcome(
-            approved,
-            OnboardingState.PENDING_FIRST_MESSAGE if approved else OnboardingState.DECLINED,
-            reason,
-        )
+        return JoinVerificationOutcome(True, OnboardingState.PENDING_FIRST_MESSAGE, reason)
 
     async def _handle_unregistered_group_challenge(self, chat_id: int, user_id: int, message_id: int) -> None:
         """Retire a losing delivery, or finish the card after an administrator won."""
@@ -914,7 +1734,7 @@ class OnboardingService:
             snapshot = self.repository.group_challenge_snapshot(chat_id, user_id)
             if snapshot is not None and snapshot.message_id == message_id and snapshot.token_hash is not None:
                 # The administrator adopted this exact card before awaiting
-                # Telegram. They will settle it, or reopen it on API failure.
+                # Telegram. They or the background will settle it.
                 return
             # An administrator may already have cancelled the rotation guard
             # before a late edit overwrote their final card. Re-arm cleanup
@@ -937,6 +1757,12 @@ class OnboardingService:
                     OnboardingState.PENDING_FIRST_MESSAGE, OnboardingState.OBSERVING, OnboardingState.DECLINED,
                 }:
                     approved = snapshot.state is not OnboardingState.DECLINED
+                    if approved and snapshot.prior_mute == PRIOR_MUTE_UNKNOWN and not snapshot.hold_replaced:
+                        # A late edit covered the request for an administrator's review.
+                        self.repository.request_verification_review(
+                            chat_id, user_id, datetime.now(timezone.utc).isoformat()
+                        )
+                        return
                     text = (
                         self.GROUP_CHALLENGE_WELCOME_TEXT if approved
                         else self.group_challenge_failure_text
@@ -1022,14 +1848,19 @@ class OnboardingService:
             logger.info("message.first_observed chat_id=%s user_id=%s", chat_id, user_id)
         return first_observed
 
-    async def expire_pending_verifications(self, now: datetime | None = None) -> int:
-        """Reject/ban unverified joins whose deadline passed, retrying Telegram failures later."""
+    async def expire_pending_verifications(
+        self, now: datetime | None = None, *, allowed_group_ids: frozenset[int] | None = None
+    ) -> int:
+        """Reject/ban unverified joins whose deadline passed, retrying Telegram failures later.
+
+        ``allowed_group_ids`` limits this to the groups being served; an empty set does nothing.
+        """
         current = now or datetime.now(timezone.utc)
         timestamp = current.isoformat()
         retry_before = (current - timedelta(minutes=2)).isoformat()
-        departures = self.repository.pending_verification_departures(retry_before)
+        departures = self.repository.pending_verification_departures(retry_before, allowed_group_ids)
         expired = self.repository.expired_pending_verifications(
-            timestamp, self._undelivered_challenge_deadline(current)
+            timestamp, self._undelivered_challenge_deadline(current), allowed_group_ids
         )
         # A join-request flood can leave thousands of expired rows. Eight workers
         # reduce recovery from roughly an hour to minutes while staying below
@@ -1046,7 +1877,9 @@ class OnboardingService:
             async with semaphore:
                 chat_id, user_id = record
                 if self.repository.claim_verification_departure(chat_id, user_id, timestamp, retry_before=retry_before):
-                    return int(await self._complete_verification_departure(chat_id, user_id, timestamp))
+                    return int(await self._complete_verification_departure(
+                        chat_id, user_id, timestamp, retry=True
+                    ))
                 return 0
 
         return sum(await asyncio.gather(
@@ -1060,7 +1893,7 @@ class OnboardingService:
         current: datetime,
         timestamp: str,
     ) -> int:
-        chat_id, user_id, verification_flow, state, message_id = record
+        chat_id, user_id, verification_flow, state, _ = record
         if state is OnboardingState.VERIFICATION_PENDING and verification_flow == "join_request":
             try:
                 already_joined = await self.gateway.is_group_member(chat_id, user_id)
@@ -1089,7 +1922,8 @@ class OnboardingService:
                 # The new-member event can be delayed or missed during a deployment.
                 # Do not reject an already approved member; convert them to the second
                 # stage instead, which gets its own fresh timeout.
-                if self.repository.mark_join_request_manually_approved(chat_id, user_id, timestamp):
+                approved = self.repository.mark_join_request_manually_approved(chat_id, user_id, timestamp)
+                if approved is not None:
                     await self._send_manual_join_welcome(chat_id, user_id)
                     try:
                         _ = await self._start_group_challenge(
@@ -1098,6 +1932,7 @@ class OnboardingService:
                             username=None,
                             verification_flow="join_request",
                             started_at=current,
+                            admission=approved,
                         )
                     except Exception:
                         logger.exception(
@@ -1118,25 +1953,26 @@ class OnboardingService:
                 verification_flow,
             )
             return 0
+        if state is OnboardingState.SECONDARY_VERIFICATION_PENDING:
+            # Timing out is as final as a third wrong answer, and is carried out in the same way.
+            decision = self.repository.unfinished_rejection(chat_id=chat_id, user_id=user_id)
+            if decision is None or await self._try_to_settle(decision) not in {"removed", "kept"}:
+                return 0
+            logger.info(
+                "onboarding.expired chat_id=%s user_id=%s flow=%s", chat_id, user_id, verification_flow
+            )
+            return 1
         try:
             if state is OnboardingState.VERIFICATION_PENDING and verification_flow == "join_request":
                 await self.gateway.decline_join_request(chat_id, user_id)
             else:
-                # The member is already in the group during the post-join challenge.
+                # A first-stage record from before direct joins got their question in the group.
                 await self._ban_failed_verification(chat_id, user_id)
         except Exception as error:
             if self._is_terminal_expiry_error(error):
                 finalized = self._finalize_expired_record(
                     chat_id, user_id, verification_flow, state, timestamp
                 )
-                if finalized and state is OnboardingState.SECONDARY_VERIFICATION_PENDING:
-                    await self._replace_group_challenge_message(
-                        chat_id,
-                        message_id,
-                        user_id,
-                        self.group_challenge_failure_text,
-                        delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
-                    )
                 logger.info(
                     "onboarding.expiry_already_closed chat_id=%s user_id=%s flow=%s reason=%s",
                     chat_id,
@@ -1157,14 +1993,6 @@ class OnboardingService:
             chat_id, user_id, verification_flow, state, timestamp
         )
         if finalized:
-            if state is OnboardingState.SECONDARY_VERIFICATION_PENDING:
-                await self._replace_group_challenge_message(
-                    chat_id,
-                    message_id,
-                    user_id,
-                    self.group_challenge_failure_text,
-                    delete_after_seconds=self.TEMPORARY_NOTICE_DELETE_SECONDS,
-                )
             logger.info(
                 "onboarding.expired chat_id=%s user_id=%s flow=%s",
                 chat_id,

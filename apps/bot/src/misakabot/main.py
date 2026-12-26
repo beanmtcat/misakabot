@@ -28,6 +28,7 @@ from .llm import (
     RuleBasedModerationClient,
 )
 from .join_guard import JoinGuardPolicy
+from .lottery import LotteryService
 from .memory_agent import MemoryExtractionService
 from .onboarding import OnboardingService
 from .pydantic_chat import PydanticGroupReplyClient
@@ -35,7 +36,9 @@ from .pydantic_moderation import PydanticModerationClient
 from .repository import AuditRepository, PostgresAuditRepository
 from .service import ModerationService
 from .webhook import build_webhook_app
-from .workers import verification_expiry_worker
+from .mute_ledger import MuteLedger
+from .mute_recovery import MuteRecovery
+from .workers import lottery_worker, mute_recovery_worker, verification_expiry_worker
 
 
 class _PollingDispatcher(Protocol):
@@ -205,6 +208,7 @@ async def run_bot(settings: Settings) -> None:
     moderation_client: ModerationClient | None = None
     group_reply_client: GroupReplyClient | None = None
     memory_extractor: MemoryExtractionService | None = None
+    lottery: LotteryService | None = None
     try:
         bot_identity = await bot.get_me()
         gateway = AiogramGateway(
@@ -242,6 +246,7 @@ async def run_bot(settings: Settings) -> None:
         )
         _ = await onboarding.resume_pending_direct_join_challenges(settings.allowed_group_ids)
         _ = await onboarding.resume_undelivered_group_challenges(settings.allowed_group_ids)
+        _ = await onboarding.resume_unfinished_group_decisions(settings.allowed_group_ids)
         group_reply_client = build_group_reply_client(settings, repository=repository)
         if settings.memory_extraction_enabled and isinstance(group_reply_client, PydanticGroupReplyClient):
             memory_extractor = MemoryExtractionService(
@@ -252,6 +257,14 @@ async def run_bot(settings: Settings) -> None:
                 auto_confirm_group_memories=settings.group_memory_auto_confirm,
                 is_authorized_admin=gateway.is_group_administrator,
             )
+        lottery = LotteryService(
+            bot, repository, gateway,
+            timezone_name=settings.group_timezone, bot_username=bot_identity.username,
+            allowed_group_ids=settings.allowed_group_ids,
+        )
+        mute_recovery = MuteRecovery(
+            bot, MuteLedger(repository, active_mute_until=gateway.active_mute_until), settings.allowed_group_ids
+        )
         dispatcher = build_dispatcher(
             bot,
             service,
@@ -267,6 +280,7 @@ async def run_bot(settings: Settings) -> None:
             checkin_enabled=settings.checkin_enabled,
             checkin_delete_after_seconds=settings.checkin_delete_after_seconds,
             owner_user_id=settings.bot_owner_user_id,
+            lottery=lottery,
         )
         logger.info(
             "bot.starting allowed_group_count=%s llm_mode=%s chat_backend=%s moderation_backend=%s transport=%s group_reply_enabled=%s",
@@ -287,6 +301,8 @@ async def run_bot(settings: Settings) -> None:
                         repository,
                         onboarding,
                         memory_extractor=memory_extractor,
+                        lottery=lottery,
+                        mute_recovery=mute_recovery,
                     ),
                     host=settings.bot_api_host,
                     port=settings.bot_api_port,
@@ -304,13 +320,18 @@ async def run_bot(settings: Settings) -> None:
             memory_extractor=memory_extractor,
             memory_extraction_interval_seconds=settings.memory_extraction_interval_seconds,
         ))
+        lottery_task = asyncio.create_task(lottery_worker(lottery))
+        mute_task = asyncio.create_task(mute_recovery_worker(mute_recovery))
         try:
             await _start_polling(dispatcher, bot)
         finally:
-            _ = expiry_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await expiry_task
+            for worker_task in (expiry_task, lottery_task, mute_task):
+                _ = worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
     finally:
+        if lottery is not None:
+            lottery.close()
         if isinstance(group_reply_client, PydanticGroupReplyClient):
             await group_reply_client.aclose()
         if isinstance(moderation_client, PydanticModerationClient):

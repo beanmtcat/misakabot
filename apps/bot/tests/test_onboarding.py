@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
-from misakabot.domain import DirectJoinInput, JoinRequestInput, OnboardingState
+from misakabot.domain import FOREVER, DirectJoinInput, JoinRequestInput, OnboardingState
 from misakabot.onboarding import OnboardingService
 from misakabot.join_questions import GLOSSARY_QUESTIONS
 from misakabot.repository import AuditRepository
@@ -26,7 +26,8 @@ class FakeGateway:
         self.sent_group_preparing: list[bool] = []
         self.deleted_messages: list[tuple[int, int]] = []
         self.rotated_challenges: list[tuple[int, str, int]] = []
-        self.restricted: list[tuple[int, int, int]] = []
+        self.restricted: list[tuple[int, int]] = []
+        self.muted_until: dict[tuple[int, int], datetime] = {}
         self.released: list[tuple[int, int]] = []
         self.banned: list[tuple[int, int]] = []
         self.ban_durations: list[int] = []
@@ -128,10 +129,18 @@ class FakeGateway:
         self.manual_join_welcomes.append((chat_id, user_id))
 
     async def restrict_member(self, chat_id: int, user_id: int, minutes: int) -> None:
-        self.restricted.append((chat_id, user_id, minutes))
+        raise AssertionError("entry verification must not use the ordinary mute")
+
+    async def restrict_until_verified(self, chat_id: int, user_id: int) -> None:
+        self.restricted.append((chat_id, user_id))
+        self.muted_until[(chat_id, user_id)] = FOREVER
+
+    async def active_mute_until(self, chat_id: int, user_id: int) -> datetime | None:
+        return self.muted_until.get((chat_id, user_id))
 
     async def release_member(self, chat_id: int, user_id: int) -> None:
         self.released.append((chat_id, user_id))
+        _ = self.muted_until.pop((chat_id, user_id), None)
 
     async def ban_member(self, chat_id: int, user_id: int, *, duration_hours: int = 0) -> None:
         self.banned.append((chat_id, user_id))
@@ -538,7 +547,7 @@ class OnboardingServiceTests(unittest.TestCase):
         self.assertEqual(self.gateway.replaced_group_channel_urls[-1], "https://t.me/dmitnews")
         self.assertEqual(self.gateway.replaced_group_delete_after[-1], 60)
 
-    def test_second_stage_reopens_when_telegram_cannot_release_member(self) -> None:
+    def test_pass_stands_when_telegram_cannot_release_member(self) -> None:
         self.gateway = ReleaseFailingGateway()
         self.service = OnboardingService(
             self.repository, self.gateway, join_verify_url="https://dashboard.example/join-verify"
@@ -547,11 +556,11 @@ class OnboardingServiceTests(unittest.TestCase):
 
         outcome = asyncio.run(self.service.verify_group_challenge(self._correct_group_callback(), 43))
 
-        self.assertFalse(outcome.accepted)
-        self.assertEqual(outcome.state, OnboardingState.SECONDARY_VERIFICATION_PENDING)
-        self.assertEqual(
-            self.repository.onboarding_state(-100123, 43), OnboardingState.SECONDARY_VERIFICATION_PENDING
-        )
+        self.assertTrue(outcome.accepted)
+        self.assertIn("稍后会自动重试", outcome.reason)
+        _ = asyncio.run(self.service.expire_pending_verifications(datetime.now(timezone.utc) + timedelta(days=1)))
+        self.assertEqual(self.gateway.banned, [])  # an open question would have run out here
+        self.assertEqual(self.repository.onboarding_state(-100123, 43), OnboardingState.PENDING_FIRST_MESSAGE)
 
     def test_secondary_challenge_bans_after_three_wrong_answers(self) -> None:
         asyncio.run(self.service.start_direct_join(DirectJoinInput(chat_id=-100123, user_id=43)))

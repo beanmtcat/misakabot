@@ -12,7 +12,9 @@ from .gateway import AiogramGateway
 from .onboarding import OnboardingService
 
 if TYPE_CHECKING:
+    from .lottery import LotteryService
     from .memory_agent import MemoryExtractionService
+    from .mute_recovery import MuteRecovery
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -52,6 +54,27 @@ async def _run_background_operation(
             await asyncio.sleep(delay)
     return False
 
+
+async def lottery_worker(lottery: LotteryService, interval_seconds: float = 30.0) -> None:
+    """Run lottery steps on their own schedule, immediately when a lottery fills up."""
+    while True:
+        try:
+            _ = await lottery.run_due()
+        except Exception:
+            logger.exception("lottery_worker.iteration_failed")
+        await lottery.wait_for_work(interval_seconds)
+
+
+async def mute_recovery_worker(recovery: MuteRecovery, interval_seconds: float = 30.0) -> None:
+    """Settle mutes with an unknown outcome and deliver notices that never arrived."""
+    while True:
+        try:
+            await recovery.run_once()
+        except Exception:
+            logger.exception("mute_recovery_worker.iteration_failed")
+        await asyncio.sleep(interval_seconds)
+
+
 async def verification_expiry_worker(
     onboarding: OnboardingService,
     gateway: AiogramGateway | None = None,
@@ -66,20 +89,27 @@ async def verification_expiry_worker(
     last_extraction_at = 0.0
     try:
         while True:
+            async def expire() -> int:
+                # Always scoped, also when no group is served: then nobody may be removed anywhere.
+                return await onboarding.expire_pending_verifications(allowed_group_ids=allowed_group_ids)
+
             if allowed_group_ids:
                 async def retry_undelivered() -> int:
                     return await onboarding.resume_undelivered_group_challenges(allowed_group_ids)
 
+                async def finish_decisions() -> int:
+                    return await onboarding.resume_unfinished_group_decisions(allowed_group_ids)
+
                 _ = await _run_background_operation("challenge_delivery", retry_undelivered)
-            _ = await _run_background_operation(
-                "expiry_iteration", onboarding.expire_pending_verifications
-            )
+                _ = await _run_background_operation("challenge_decisions", finish_decisions)
+            _ = await _run_background_operation("expiry_iteration", expire)
             if gateway is not None:
                 # Deletion queue and webhook retention are independent of an
                 # onboarding failure and must still receive their next retry.
                 _ = await _run_background_operation(
                     "housekeeping", gateway.process_scheduled_message_deletions
                 )
+
             async def prune_group_chat() -> int:
                 cutoff = (
                     datetime.now(timezone.utc) - timedelta(hours=group_message_retention_hours)

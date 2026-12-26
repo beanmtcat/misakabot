@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -12,12 +13,29 @@ from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReactionTypeEmoji
 
+from .chat_mute import (
+    MemberCheck,
+    SelfMuteAction,
+    mute_notice,
+    mute_release_keyboard,
+)
 from .checkin import CHECKIN_MUTE_FAILED_REACTION, ToxicCheckinService
-from .domain import ReplyRequest
+from .domain import OnboardingState, ReplyRequest, is_mute_length
 from .knowledge import dmit_knowledge_for_query
 from .llm import GroupReplyClient
 from .memory_command import MemoryCommandService, might_be_memory_command
-from .owner_moderation import MemberReleaser, MemberRestrictor, OwnerModerationService
+from .mute_intent import (
+    CLARIFICATION,
+    DURATION_CLARIFICATION,
+    MuteIntentClassifier,
+    requested_minutes,
+)
+from .mute_ledger import MuteLedger, MuteLookup, MuteRecord
+from .owner_moderation import (
+    MemberReleaser,
+    MemberRestrictor,
+    OwnerModerationService,
+)
 from .repository import AuditRepository
 from .telegram_format import can_send_telegram_html
 
@@ -27,6 +45,29 @@ logger.addHandler(logging.NullHandler())
 BOT_WAKE_WORDS = ("猫猫",)
 AdminChecker = Callable[[int, int], Awaitable[bool]]
 MessageDeletionScheduler = Callable[[int, int, int], Awaitable[None]]
+
+async def _send_generated_reply(
+    message: Message,
+    plain: str,
+    html: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message | None:
+    """A deleted reply target is terminal. Let transient failures reach the webhook."""
+    try:
+        if html is not None and can_send_telegram_html(html):
+            try:
+                return await message.reply(html, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+            except TelegramBadRequest as error:
+                if "can't parse entities" not in error.message.casefold():
+                    raise
+                logger.warning("group_reply.html_parse_fallback message_id=%s", message.message_id)
+        return await message.reply(plain, reply_markup=reply_markup)
+    except TelegramBadRequest as error:
+        if "message to be replied not found" not in error.message.casefold():
+            raise
+        logger.info("group_reply.reply_target_missing message_id=%s", message.message_id)
+        return None
+
 
 def _message_text(message: Message) -> str:
     """Return the user-visible text that is safe to send as short LLM context."""
@@ -116,6 +157,8 @@ class GroupReplyService:
         owner_user_id: int | None = None,
         restrict_member: MemberRestrictor | None = None,
         release_member: MemberReleaser | None = None,
+        is_member_unrestricted: MemberCheck | None = None,
+        active_mute_until: MuteLookup | None = None,
         owner_moderation_service: OwnerModerationService | None = None,
     ) -> None:
         self.bot: Bot = bot
@@ -127,6 +170,9 @@ class GroupReplyService:
         self.is_authorized_admin: AdminChecker | None = is_authorized_admin
         self.checkin_enabled: bool = checkin_enabled
         self.restrict_member: MemberRestrictor | None = restrict_member
+        self.is_member_unrestricted: MemberCheck | None = is_member_unrestricted
+        self.owner_user_id: int | None = owner_user_id
+        self.mute_ledger: MuteLedger = MuteLedger(repository, active_mute_until=active_mute_until)
         self.checkin_delete_after_seconds: int = checkin_delete_after_seconds
         self.schedule_message_deletion: MessageDeletionScheduler | None = schedule_message_deletion
         self.checkin_service: ToxicCheckinService = (
@@ -138,6 +184,7 @@ class GroupReplyService:
 
             if isinstance(client, PydanticGroupReplyClient):
                 pydantic_bundle = client.bundle
+        self._mute_intent: MuteIntentClassifier = MuteIntentClassifier(pydantic_bundle)
         if memory_command_service is not None:
             self.memory_command_service: MemoryCommandService | None = memory_command_service
         elif pydantic_bundle is not None:
@@ -162,6 +209,7 @@ class GroupReplyService:
                 restrict_member=restrict_member,
                 release_member=release_member,
                 bundle=pydantic_bundle,
+                ledger=self.mute_ledger,
             )
         else:
             self.owner_moderation_service = None
@@ -260,23 +308,48 @@ class GroupReplyService:
                 exc_info=True,
             )
 
-    async def _mute_checkin_user(self, message: Message, user_id: int, minutes: int) -> bool:
+    async def _mute_for_checkin(self, message: Message, user_id: int, minutes: int, taunt: str) -> MuteRecord | None:
+        """Mute at most once per check-in message, and never on top of an existing restriction."""
         restrictor = self.restrict_member
         if restrictor is None:
-            return False
+            return None
+        chat_id = message.chat.id
+        previous = self.mute_ledger.find(chat_id, message.message_id)
+        if previous is not None:
+            return await self.mute_ledger.reconcile(previous)
         try:
-            await restrictor(message.chat.id, user_id, minutes)
-        except Exception:
-            # Admins/owner cannot be restricted, or the bot may lack rights; never break handling.
+            async with self.mute_ledger.member_lock(chat_id, user_id) as lock:
+                # Before the claim: nothing has been sent if this fails, and the recorded
+                # expiry then starts at the same moment as Telegram's.
+                blocked = True
+                error: Exception | None = None
+                try:
+                    state = self.repository.onboarding_state(chat_id, user_id)
+                    blocked = state is OnboardingState.SECONDARY_VERIFICATION_PENDING or (
+                        self.is_member_unrestricted is not None
+                        and not await self.is_member_unrestricted(chat_id, user_id)
+                    )
+                except Exception as failure:
+                    error = failure
+                record = self.mute_ledger.claim(
+                    kind="checkin", chat_id=chat_id, trigger_message_id=message.message_id,
+                    actor_id=user_id, target_id=user_id, minutes=minutes, reason=taunt,
+                )
+                if isinstance(record, str):
+                    return None
+                if blocked:
+                    record = self.mute_ledger.mark_failed(record)
+                else:
+                    record, error = await self.mute_ledger.execute(lock, record, restrictor)
+        except Exception as failure:
+            # Admins/owner cannot be restricted, or a lookup failed; never break message handling.
+            error, record = failure, None
+        if error is not None:
             logger.info(
                 "group_reply.checkin_mute_failed chat_id=%s user_id=%s minutes=%s",
-                message.chat.id,
-                user_id,
-                minutes,
-                exc_info=True,
+                chat_id, user_id, minutes, exc_info=error,
             )
-            return False
-        return True
+        return record
 
     async def _try_handle_checkin(self, message: Message) -> bool:
         if not self.checkin_enabled or message.from_user is None:
@@ -289,14 +362,21 @@ class GroupReplyService:
         )
         if not outcome.handled:
             return False
-        muted = False
-        if outcome.mute_minutes:
-            muted = await self._mute_checkin_user(message, message.from_user.id, outcome.mute_minutes)
+        record: MuteRecord | None = None
+        if outcome.mute_minutes and outcome.reply_text:
+            record = await self._mute_for_checkin(
+                message, message.from_user.id, outcome.mute_minutes, outcome.reply_text
+            )
+        muted = record is not None and record.status == "muted"
         # Taunt only when the mute actually landed; otherwise (admins/owner, no rights)
         # silently react with an eye-roll on their message.
-        if muted and outcome.reply_text:
-            await self._reply_to_checkin(message, outcome.reply_text)
-        elif not muted:
+        if record is not None and muted:
+            if not record.notified:
+                await self._reply_to_checkin(message, record.reason)
+                token = self.mute_ledger.claim_notice(record)
+                if token is not None:
+                    self.mute_ledger.finish_notice(record, token, None)
+        else:
             await self._react_to_checkin(message, CHECKIN_MUTE_FAILED_REACTION)
         logger.info(
             "group_reply.checkin_handled chat_id=%s message_id=%s user_id=%s mute_minutes=%s muted=%s",
@@ -307,6 +387,64 @@ class GroupReplyService:
             muted,
         )
         return True
+
+    def _self_mute_action(self, message: Message) -> SelfMuteAction | None:
+        if (
+            message.from_user is None
+            or message.sender_chat is not None
+            or self.restrict_member is None
+            or self.is_authorized_admin is None
+            or self.is_member_unrestricted is None
+        ):
+            return None
+        return SelfMuteAction(
+            chat_id=message.chat.id,
+            actor_id=message.from_user.id,
+            target_id=message.from_user.id,
+            trigger_message_id=message.message_id,
+            repository=self.repository,
+            ledger=self.mute_ledger,
+            is_authorized_admin=self.is_authorized_admin,
+            restrict_member=self.restrict_member,
+            is_member_unrestricted=self.is_member_unrestricted,
+            owner_user_id=self.owner_user_id,
+        )
+
+    async def _send_mute_result(
+        self,
+        message: Message,
+        record: MuteRecord,
+        plain: str = "",
+        html: str | None = None,
+        *,
+        append_notice: bool = True,
+    ) -> Message | None:
+        """Deliver a mute's outcome even if the triggering message is gone, then store it.
+
+        Failures propagate: the webhook retries and ``handle`` then resends only this notice.
+        """
+        token = self.mute_ledger.claim_notice(record)
+        if token is None:
+            return None  # recovery is delivering it right now, or already has
+        notice = mute_notice(record, self.mute_ledger.now())
+        keyboard = mute_release_keyboard(record, self.mute_ledger.now())
+        if not plain:
+            plain, html = notice, None
+        elif append_notice:
+            plain = f"{plain}\n\n{notice}"
+            html = f"{html}\n\n{html_lib.escape(notice)}" if html is not None else None
+        try:
+            sent = await _send_generated_reply(message, plain, html, keyboard)
+            if sent is None:
+                thread_id = message.message_thread_id if message.is_topic_message is True else None
+                sent = await self.bot.send_message(
+                    message.chat.id, notice, reply_markup=keyboard, message_thread_id=thread_id
+                )
+        except Exception:
+            self.mute_ledger.abandon_notice(record, token)
+            raise
+        self.mute_ledger.finish_notice(record, token, sent.message_id)
+        return sent
 
     async def handle(self, message: Message) -> None:
         if message.from_user is None:
@@ -322,6 +460,12 @@ class GroupReplyService:
             message, bot_user_id=self.bot_user_id, bot_username=bot_username
         ):
             return
+        previous = self.mute_ledger.find(message.chat.id, message.message_id)
+        if previous is not None:
+            # A retried update: the punishment was already attempted, so only the notice may be due.
+            if not previous.notified:
+                _ = await self._send_mute_result(message, await self.mute_ledger.reconcile(previous))
+            return
         user_message = _reply_prompt_text(_message_text(message), bot_username)
         if not user_message:
             _ = await message.reply("想问什么？请在 @Bot 后补充具体问题。")
@@ -333,17 +477,13 @@ class GroupReplyService:
         if self.owner_moderation_service is not None:
             mod_reply = await self.owner_moderation_service.try_handle(message, user_message)
             if mod_reply is not None:
-                try:
-                    _ = await message.reply(
-                        mod_reply.text_html,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=mod_reply.reply_markup,
+                owner_mute = self.mute_ledger.find(message.chat.id, message.message_id)
+                if owner_mute is not None:
+                    _ = await self._send_mute_result(
+                        message, owner_mute, mod_reply.text_plain, mod_reply.text_html, append_notice=False
                     )
-                except TelegramBadRequest:
-                    _ = await message.reply(
-                        mod_reply.text_plain,
-                        reply_markup=mod_reply.reply_markup,
-                    )
+                    return
+                _ = await _send_generated_reply(message, mod_reply.text_plain, mod_reply.text_html)
                 return
         if self.memory_command_service is not None and (
             self.memory_command_service.has_active_clarification(message.chat.id, message.from_user.id)
@@ -391,6 +531,21 @@ class GroupReplyService:
             () if use_pydantic
             else (dmit_knowledge_for_query(user_message) if message.chat.id in dmit_knowledge_group_ids else ())
         )
+        self_mute: SelfMuteAction | None = None
+        if use_pydantic and (candidate_self_mute := self._self_mute_action(message)) is not None:
+            intent = await self._mute_intent.classify(user_message)
+            if intent == "unclear":
+                _ = await _send_generated_reply(message, CLARIFICATION)
+                return
+            if intent == "self":
+                stated = requested_minutes(user_message)
+                if stated is not None and (stated == "unclear" or not is_mute_length(stated)):
+                    _ = await _send_generated_reply(message, DURATION_CLARIFICATION)
+                    return
+                self_mute = candidate_self_mute
+                if stated is not None:
+                    self_mute.minutes = stated
+        mute_action = self_mute
         thinking_task = asyncio.create_task(self.keep_typing(message))
         formatted_html: str | None = None
         try:
@@ -419,6 +574,7 @@ class GroupReplyService:
                     memories=memories,
                     knowledge=knowledge,
                     dmit_allowed=message.chat.id in dmit_knowledge_group_ids,
+                    self_mute=self_mute,
                     now=now_dt,
                 )
                 structured = await group_reply_client.reply_structured(request)
@@ -439,25 +595,22 @@ class GroupReplyService:
                 message.message_id,
                 message.from_user.id,
             )
-            _ = await message.reply("抱歉，暂时无法回复，请稍后再试。")
+            # The mute may already have landed before the model failed; never leave it unannounced.
+            if mute_action is not None and mute_action.record is not None:
+                _ = await self._send_mute_result(message, mute_action.record)
+            else:
+                _ = await _send_generated_reply(message, "抱歉，暂时无法回复，请稍后再试。")
             return
         finally:
             _ = thinking_task.cancel()
             with suppress(asyncio.CancelledError):
                 await thinking_task
-        if formatted_html is not None and can_send_telegram_html(formatted_html):
-            try:
-                sent = await message.reply(formatted_html, parse_mode=ParseMode.HTML)
-            except TelegramBadRequest:
-                logger.warning(
-                    "group_reply.html_parse_fallback chat_id=%s message_id=%s",
-                    message.chat.id,
-                    message.message_id,
-                    exc_info=True,
-                )
-                sent = await message.reply(answer)
+        if mute_action is not None and mute_action.record is not None:
+            sent = await self._send_mute_result(message, mute_action.record, answer, formatted_html)
         else:
-            sent = await message.reply(answer)
+            sent = await _send_generated_reply(message, answer, formatted_html)
+        if sent is None:
+            return
         try:
             now = datetime.now(timezone.utc).isoformat()
             repository.record_assistant_message(message.chat.id, message.from_user.id, "user", user_message, now)
@@ -686,16 +839,10 @@ class GroupReplyService:
             )
         except Exception:
             logger.exception("group_reply.day_summary_failed chat_id=%s", message.chat.id)
-            _ = await message.reply("抱歉，生成讨论总结时超时或失败，请稍后再试。")
+            _ = await _send_generated_reply(message, "抱歉，生成讨论总结时超时或失败，请稍后再试。")
             return
         finally:
             _ = thinking_task.cancel()
             with suppress(asyncio.CancelledError):
                 await thinking_task
-        if report.telegram_html is not None and can_send_telegram_html(report.telegram_html):
-            try:
-                _ = await message.reply(report.telegram_html, parse_mode=ParseMode.HTML)
-                return
-            except TelegramBadRequest:
-                logger.warning("group_reply.summary_html_parse_fallback chat_id=%s", message.chat.id, exc_info=True)
-        _ = await message.reply(report.summary)
+        _ = await _send_generated_reply(message, report.summary, report.telegram_html)

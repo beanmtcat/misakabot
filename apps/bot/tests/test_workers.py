@@ -20,14 +20,20 @@ class BackgroundOperationTests(unittest.IsolatedAsyncioTestCase):
             calls.append("recover")
             return 0
 
-        async def expire() -> int:
+        async def expire(*, allowed_group_ids: frozenset[int]) -> int:
+            self.assertEqual(allowed_group_ids, frozenset({-100}))
             calls.append("expire")
+            return 0
+
+        async def decisions(_: object) -> int:
+            calls.append("decisions")
             return 0
 
         async def housekeeping() -> None:
             calls.append("housekeeping")
 
         onboarding.resume_undelivered_group_challenges = recover
+        onboarding.resume_unfinished_group_decisions = decisions
         onboarding.expire_pending_verifications = expire
         gateway.process_scheduled_message_deletions = housekeeping
         with patch("misakabot.workers.asyncio.sleep", new=AsyncMock(
@@ -37,7 +43,7 @@ class BackgroundOperationTests(unittest.IsolatedAsyncioTestCase):
                 await verification_expiry_worker(
                     onboarding, gateway, allowed_group_ids=frozenset({-100})
                 )
-        self.assertEqual(calls, ["recover", "expire", "housekeeping"])
+        self.assertEqual(calls, ["recover", "decisions", "expire", "housekeeping"])
 
     async def test_transient_failure_is_retried(self) -> None:
         operation = AsyncMock(side_effect=[RuntimeError("database restart"), None])

@@ -21,10 +21,12 @@ from .config import Settings
 from .gateway import AiogramGateway
 from .join_verify import TurnstileVerifier, join_verify_page
 from .memory_agent import MemoryExtractionService
+from .lottery import LotteryService
 from .onboarding import OnboardingService
 from .repository import AuditRepository
 from .telegram_init_data import InitDataError, verify_init_data
-from .workers import verification_expiry_worker
+from .mute_recovery import MuteRecovery
+from .workers import lottery_worker, mute_recovery_worker, verification_expiry_worker
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -53,6 +55,8 @@ def build_webhook_app(
     turnstile: TurnstileVerifier | None = None,
     memory_extractor: MemoryExtractionService | None = None,
     *,
+    lottery: LotteryService | None = None,
+    mute_recovery: MuteRecovery | None = None,
     detached_retry_delay_seconds: float = 10.0,
     detached_recovery_interval_seconds: float = 5.0,
     detached_lease_ttl_seconds: float = 120.0,
@@ -167,6 +171,8 @@ def build_webhook_app(
                 memory_extractor=memory_extractor,
                 memory_extraction_interval_seconds=settings.memory_extraction_interval_seconds,
             ))
+        lottery_task = asyncio.create_task(lottery_worker(lottery)) if lottery is not None else None
+        mute_task = asyncio.create_task(mute_recovery_worker(mute_recovery)) if mute_recovery is not None else None
         logger.info("webhook.registered url=%s", settings.telegram_webhook_url)
         try:
             yield
@@ -183,10 +189,13 @@ def build_webhook_app(
                 for task in pending:
                     with suppress(asyncio.CancelledError, Exception):
                         await task
-            if expiry_task is not None:
-                _ = expiry_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await expiry_task
+            for worker_task in (expiry_task, lottery_task, mute_task):
+                if worker_task is not None:
+                    _ = worker_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker_task
+            if lottery is not None:
+                lottery.close()
             await bot.session.close()
 
     # create_app also hosts the audit API routes. Supplying the lifespan here keeps

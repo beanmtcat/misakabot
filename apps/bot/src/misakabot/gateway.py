@@ -18,6 +18,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import ChatMemberUnion, InlineKeyboardButton, InlineKeyboardMarkup
 
+from .domain import FOREVER, MAX_MUTE_MINUTES, MIN_MUTE_MINUTES, MuteLimitError, MuteMinutes, is_mute_length
 from .onboarding import OnboardingService
 from .repository import AuditRepository
 
@@ -40,6 +41,13 @@ def sanitize_display_name(name: str) -> str:
     return " ".join(visible.split())[:_DISPLAY_NAME_LIMIT]
 
 
+_SENDING_PERMISSIONS = (
+    "can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos",
+    "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls",
+    "can_send_other_messages", "can_add_web_page_previews", "can_invite_users",
+)
+
+
 def is_active_chat_member(member: ChatMemberUnion) -> bool:
     """Return actual membership, including Telegram's restricted/is_member split.
 
@@ -55,6 +63,8 @@ def is_active_chat_member(member: ChatMemberUnion) -> bool:
 class AiogramGateway:
     _DELETION_LEASE_SECONDS: int = 120
     _DELETION_REQUEST_TIMEOUT_SECONDS: int = 30
+    # Telegram takes an end less than 30 seconds ahead as "forever"; the rest is for the way there.
+    MIN_MUTE_LEFT: timedelta = timedelta(seconds=35)
     _ADMIN_CACHE_TTL_SECONDS: float = 30.0
     _WEBHOOK_UPDATE_RETENTION_DAYS: int = 7
     _ABANDONED_WEBHOOK_LEASE_RETENTION_DAYS: int = 1
@@ -88,14 +98,49 @@ class AiogramGateway:
             logger.debug("gateway.invalidate_deleted_group_message_failed chat_id=%s message_id=%s", chat_id, message_id)
 
     async def restrict_member(self, chat_id: int, user_id: int, minutes: int) -> None:
-        from datetime import datetime, timedelta, timezone
+        """Mute for ``minutes``, or until the exact moment a ``MuteMinutes`` carries.
+
+        The end is checked as well as the length: a wrong one would exceed the limit, and one that
+        is already (nearly) over would mute forever.
+        """
         from aiogram.types import ChatPermissions
 
+        limit = f"a mute must last {MIN_MUTE_MINUTES} to {MAX_MUTE_MINUTES} minutes"
+        if not is_mute_length(minutes):
+            raise MuteLimitError(limit)
+        now = datetime.now(timezone.utc)
+        until = minutes.until if isinstance(minutes, MuteMinutes) else now + timedelta(minutes=minutes)
+        if until.tzinfo is None or not (
+            now + self.MIN_MUTE_LEFT <= until <= now + timedelta(minutes=MAX_MUTE_MINUTES)
+        ):
+            raise MuteLimitError(limit)
         _ = await self.bot.restrict_chat_member(
             chat_id,
             user_id,
             permissions=ChatPermissions(can_send_messages=False),
-            until_date=datetime.now(timezone.utc) + timedelta(minutes=minutes),
+            until_date=until,
+        )
+
+    async def restrict_until_verified(self, chat_id: int, user_id: int) -> None:
+        """Entry verification only: no sending until ``release_member``, however long that takes."""
+        from aiogram.types import ChatPermissions
+
+        _ = await self.bot.restrict_chat_member(
+            chat_id, user_id, permissions=ChatPermissions(can_send_messages=False)
+        )
+
+    async def restore_mute(self, chat_id: int, user_id: int, until: datetime) -> None:
+        """Entry verification only: put back the mute it interrupted, with the end it already had.
+
+        This never starts or extends one, so the length limit of ``restrict_member`` is not about it.
+        An end that is (nearly) over is refused, because Telegram would make it permanent.
+        """
+        from aiogram.types import ChatPermissions
+
+        if until.tzinfo is None or until < datetime.now(timezone.utc) + self.MIN_MUTE_LEFT:
+            raise MuteLimitError("the interrupted mute is over")
+        _ = await self.bot.restrict_chat_member(
+            chat_id, user_id, permissions=ChatPermissions(can_send_messages=False), until_date=until
         )
 
     async def ban_member(self, chat_id: int, user_id: int, *, duration_hours: int = 0) -> None:
@@ -128,6 +173,54 @@ class AiogramGateway:
     async def is_group_member(self, chat_id: int, user_id: int) -> bool:
         member = await self._get_chat_member(chat_id, user_id)
         return is_active_chat_member(member)
+
+    async def is_member_unrestricted(self, chat_id: int, user_id: int) -> bool:
+        """In the group without any personal sending restriction a new mute would replace.
+
+        Telegram keeps the ``restricted`` status for members this Bot released, so only
+        permissions that the group itself grants count as an existing punishment.
+        """
+        member = await self._get_chat_member(chat_id, user_id)
+        if not is_active_chat_member(member):
+            return False
+        denied = [name for name in _SENDING_PERMISSIONS if getattr(member, name, None) is False]
+        if not denied:
+            return True
+        if "can_send_messages" in denied:
+            return False
+        defaults = (await self.bot.get_chat(chat_id)).permissions
+        return all(getattr(defaults, name, None) is False for name in denied)
+
+    async def active_mute_until(self, chat_id: int, user_id: int) -> datetime | None:
+        """Expiry of the member's current mute (the epoch if permanent), or None if not muted.
+
+        A mute outlives leaving the group, and a banned member is not simply "not muted".
+        """
+        member = await self._get_chat_member(chat_id, user_id)
+        if getattr(member.status, "value", member.status) == "kicked":
+            raise LookupError("the member is banned")
+        if getattr(member, "can_send_messages", None) is not False:
+            return None
+        until = getattr(member, "until_date", None)
+        return until if isinstance(until, datetime) else FOREVER
+
+    async def is_member_in_good_standing(self, chat_id: int, user_id: int) -> bool:
+        """In the group and not serving a long mute; brief mutes (check-in, reports) are fine."""
+        try:
+            member = await self._get_chat_member(chat_id, user_id)
+        except TelegramBadRequest as error:
+            detail = str(error).casefold()
+            if any(reason in detail for reason in ("user not found", "participant_id_invalid", "invalid user_id")):
+                return False
+            raise
+        if not is_active_chat_member(member):
+            return False
+        if getattr(member, "can_send_messages", None) is not False:
+            return True
+        # Telegram reports permanent restrictions as the epoch.
+        until = getattr(member, "until_date", None)
+        now = datetime.now(timezone.utc)
+        return isinstance(until, datetime) and now < until <= now + timedelta(days=1)
 
     async def get_member_info(self, chat_id: int, user_id: int) -> str:
         """Return a short, callback-alert-safe member summary for group administrators."""
@@ -463,6 +556,15 @@ class AiogramGateway:
         )
         if delete_after_seconds is not None:
             self._schedule_message_deletion(chat_id, message.message_id, delete_after_seconds)
+
+    async def send_verification_review(
+        self, chat_id: int, user_id: int, username: str | None, text: str
+    ) -> int:
+        """The card of a kept restriction is gone, so tell the administrators in a new message."""
+        message = await self.bot.send_message(
+            chat_id, f"{text}\n\n用户 ID：{user_id}", reply_markup=self._member_info_keyboard(user_id, username)
+        )
+        return message.message_id
 
     async def send_manual_join_welcome(self, chat_id: int, user_id: int) -> None:
         # Do not include the member's name: it can itself contain advertising content.

@@ -8,7 +8,7 @@ they consume them, rather than allowing driver ``Any`` types to escape.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, LiteralString, Protocol, TypeGuard
 
 if TYPE_CHECKING:
@@ -34,6 +34,7 @@ class DatabaseCursor(Protocol):
 
 class DatabaseConnection(Protocol):
     def execute(self, sql: LiteralString, parameters: Parameters = ()) -> DatabaseCursor: ...
+    def execute_many(self, sql: LiteralString, rows: Sequence[Parameters]) -> None: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
     def close(self) -> None: ...
@@ -86,6 +87,9 @@ class SqliteConnection:
 
     def execute(self, sql: LiteralString, parameters: Parameters = ()) -> DatabaseCursor:
         return _SqliteCursor(self._connection.execute(sql.replace("%s", "?"), parameters))
+
+    def execute_many(self, sql: LiteralString, rows: Sequence[Parameters]) -> None:
+        _ = self._connection.executemany(sql.replace("%s", "?"), rows)
 
     def commit(self) -> None:
         self._connection.commit()
@@ -140,6 +144,11 @@ class PostgresConnection:
                 self._connection.execute("LOCK TABLE member_onboarding IN SHARE ROW EXCLUSIVE MODE")
             )
         return _PostgresCursor(self._connection.execute(sql.replace("datetime('now')", "NOW()"), parameters))
+
+    def execute_many(self, sql: LiteralString, rows: Sequence[Parameters]) -> None:
+        """Send all rows in one pipelined batch instead of one round trip each."""
+        with self._connection.cursor() as cursor:
+            cursor.executemany(sql, rows)
 
     def commit(self) -> None:
         self._connection.commit()

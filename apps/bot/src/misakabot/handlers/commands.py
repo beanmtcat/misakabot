@@ -10,7 +10,8 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
-from ..domain import OnboardingState
+from ..chat_mute import MUTE_RELEASE_CALLBACK_PREFIX
+from ..mute_ledger import VerificationPendingError
 from ..group_reply import GroupReplyService
 from ..join_guard import JoinGuardMode
 from ..onboarding import OnboardingService
@@ -22,7 +23,7 @@ logger.addHandler(logging.NullHandler())
 
 
 SINGAPORE_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Singapore")
-MANAGEMENT_COMMANDS = frozenset({"audit", "unban", "join_guard", "memory", "group_memory", "summary"})
+MANAGEMENT_COMMANDS = frozenset({"audit", "unban", "join_guard", "memory", "group_memory", "summary", "lottery"})
 
 
 def is_management_command(message: Message, bot_username: str | None) -> bool:
@@ -248,38 +249,45 @@ def build_command_router(
         ):
             _ = await callback.answer("无管理员权限。", show_alert=True)
             return
-        raw_target = (callback.data or "").removeprefix("admin_unmute:")
-        if not raw_target.isdigit():
+        raw_id = (callback.data or "").removeprefix(MUTE_RELEASE_CALLBACK_PREFIX)
+        if not (raw_id.isascii() and raw_id.isdigit() and len(raw_id) <= 15):
             _ = await callback.answer("解除禁言请求无效。", show_alert=True)
             return
-        target_user_id = int(raw_target)
-        if onboarding.repository.onboarding_state(chat_id, target_user_id) is OnboardingState.SECONDARY_VERIFICATION_PENDING:
+        record_id = int(raw_id)
+
+        try:
+            refusal = await replies.mute_ledger.release(
+                record_id, chat_id, callback.message.message_id, service.gateway.release_member
+            )
+        except VerificationPendingError:
             _ = await callback.answer("该用户仍在二次验证中，请使用验证卡片上的「通过 / 拒绝」。", show_alert=True)
             return
-        try:
-            await service.gateway.release_member(chat_id, target_user_id)
         except Exception:
             logger.exception(
-                "admin_unmute.failed chat_id=%s actor_user_id=%s target_user_id=%s",
-                chat_id,
-                callback.from_user.id,
-                target_user_id,
+                "mute_release.failed chat_id=%s actor_user_id=%s record_id=%s",
+                chat_id, callback.from_user.id, record_id,
             )
             _ = await callback.answer("解除禁言失败，请检查 Bot 权限或稍后重试。", show_alert=True)
             return
+        if refusal is not None:
+            _ = await callback.answer(refusal, show_alert=True)
+            return
         logger.warning(
-            "admin_unmute.completed chat_id=%s actor_user_id=%s target_user_id=%s",
-            chat_id,
-            callback.from_user.id,
-            target_user_id,
+            "mute_release.completed chat_id=%s actor_user_id=%s record_id=%s",
+            chat_id, callback.from_user.id, record_id,
         )
         try:
             _ = await callback.message.edit_reply_markup(reply_markup=None)
         except Exception:
-            logger.debug("admin_unmute.clear_markup_failed chat_id=%s message_id=%s", chat_id, callback.message.message_id)
+            logger.debug("mute_release.clear_markup_failed chat_id=%s message_id=%s", chat_id, callback.message.message_id)
         _ = await callback.answer("已解除禁言。")
 
-    _ = router.callback_query.register(unmute_member_button, F.data.startswith("admin_unmute:"))
+    async def reject_legacy_unmute_button(callback: CallbackQuery) -> None:
+        # Old buttons name only a member, so they could lift a newer, unrelated punishment.
+        _ = await callback.answer("这个旧按钮已失效，请管理员在群成员管理里解除禁言。", show_alert=True)
+
+    _ = router.callback_query.register(reject_legacy_unmute_button, F.data.startswith("admin_unmute:"))
+    _ = router.callback_query.register(unmute_member_button, F.data.startswith(MUTE_RELEASE_CALLBACK_PREFIX))
 
     async def my_memory_command(message: Message) -> None:
         if (

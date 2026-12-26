@@ -47,6 +47,7 @@ async def register_bot_commands(bot: Bot, allowed_group_ids: frozenset[int]) -> 
                 BotCommand(command="unban", description="回复用户消息解除封禁"),
                 BotCommand(command="join_guard", description="查看或调整入群防护"),
                 BotCommand(command="memory", description="管理本群 AI 长期记忆"),
+                BotCommand(command="lottery", description="发起或取消本群抽奖"),
             ],
             scope=BotCommandScopeChatAdministrators(chat_id=chat_id),
         )

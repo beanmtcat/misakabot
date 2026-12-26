@@ -3,12 +3,15 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import AnswerCallbackQuery
+from aiogram.methods import AnswerCallbackQuery, SendMessage
 from fastapi.testclient import TestClient
 
 from misakabot.config import Settings
+from misakabot.group_reply import GroupReplyService
+from misakabot.pydantic_chat import PydanticGroupReplyClient
 from misakabot.webhook import build_webhook_app
 from misakabot.repository import AuditRepository
 
@@ -104,8 +107,36 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(menu["scope"].type, "chat_administrators")
         self.assertEqual(
             [command.command for command in menu["commands"]],
-            ["audit", "unban", "join_guard", "memory"],
+            ["audit", "unban", "join_guard", "memory", "lottery"],
         )
+
+    def test_missing_reply_target_finishes_update_without_repeating_generation(self) -> None:
+        model = Mock(spec=PydanticGroupReplyClient)
+        model.reply_structured = AsyncMock(return_value=Mock(answer="ok", telegram_html="<b>ok</b>"))
+        service = GroupReplyService(
+            bot=Mock(send_chat_action=AsyncMock()), repository=self.repository, client=model,
+            bot_user_id=999, bot_username="misaka_bot", knowledge_group_ids=frozenset(),
+        )
+        msg = Mock(message_id=12, text="猫猫，看看容器", caption=None, reply_to_message=None)
+        msg.chat.id = -100
+        msg.from_user = Mock(id=42, full_name="Alice", username="alice")
+        msg.reply = AsyncMock(side_effect=TelegramBadRequest(
+            SendMessage(chat_id=-100, text="ok"), "Bad Request: message to be replied not found"
+        ))
+
+        class Dispatcher(FakeDispatcher):
+            async def feed_update(self, _: FakeBot, update: object) -> None:
+                await service.handle(msg)
+
+        app = build_webhook_app(self.settings, self.bot, Dispatcher(), self.repository)  # type: ignore[arg-type]
+        with TestClient(app) as client:
+            for _ in range(2):
+                response = client.post("/telegram/webhook", json={"update_id": 1234},
+                                       headers={"X-Telegram-Bot-Api-Secret-Token": "expected-secret"})
+                self.assertEqual(response.status_code, 200)
+        model.reply_structured.assert_awaited_once()
+        msg.reply.assert_awaited_once()
+        self.assertFalse(self.repository.assistant_context(-100, 42))
 
     def test_rejects_an_invalid_secret(self) -> None:
         app = build_webhook_app(self.settings, self.bot, self.dispatcher, self.repository)  # type: ignore[arg-type]

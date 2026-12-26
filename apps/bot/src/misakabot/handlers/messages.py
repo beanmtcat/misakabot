@@ -8,6 +8,7 @@ from aiogram.types import Message
 
 from ..domain import Action, MessageInput, ModerationOutcome
 from ..group_reply import GroupReplyService
+from ..lottery import LotteryService, is_lottery_chatter
 from ..onboarding import OnboardingService
 from ..service import ModerationService
 from .commands import is_management_command
@@ -98,6 +99,7 @@ def build_message_router(
     onboarding: OnboardingService,
     allowed_group_ids: frozenset[int],
     replies: GroupReplyService,
+    lottery: LotteryService | None = None,
 ) -> Router:
     router = Router(name="messages")
 
@@ -209,6 +211,22 @@ def build_message_router(
                         message.chat.id,
                         message.message_id,
                         error,
+                    )
+                return
+            if (
+                lottery is not None
+                and not is_group_admin
+                and message.reply_to_message is None
+                and is_lottery_chatter(message.text or "")
+                and lottery.is_accepting(message.chat.id)
+            ):
+                # Entering is button-only; "参加" posts are just noise while a lottery runs.
+                try:
+                    await service.gateway.delete_message(message.chat.id, message.message_id)
+                except Exception as error:
+                    logger.info(
+                        "lottery.chatter_delete_failed chat_id=%s message_id=%s reason=%s",
+                        message.chat.id, message.message_id, error,
                     )
                 return
             _capture_group_message(service, message, is_edit=False)

@@ -298,6 +298,37 @@ class HandlerRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.onboarding.mark_member_departed.assert_awaited_once()
         self.onboarding.start_direct_join.assert_not_awaited()
 
+    async def test_only_restriction_changes_by_others_are_noted(self) -> None:
+        self.onboarding.note_restriction_changed = Mock()
+        user = {"id": 43, "is_bot": False, "first_name": "Member"}
+        allowed = {name: True for name in (
+            "can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos",
+            "can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages",
+            "can_add_web_page_previews", "can_react_to_messages", "can_edit_tag", "can_change_info",
+            "can_invite_users", "can_pin_messages", "can_manage_topics",
+        )}
+        free = {"status": "restricted", "user": user, "is_member": True, "until_date": 0, **allowed}
+        muted = {**free, "can_send_messages": False}
+        for index, (actor, old, new, noted) in enumerate((
+            (99, muted, {**muted, "can_invite_users": False}, True), (99, muted, free, True),
+            (99, muted, {"status": "member", "user": user}, True), (99, free, muted, True),
+            (99, {"status": "member", "user": user}, muted, True), (99, free, {**free, "can_send_polls": False}, False),
+            (99, {**muted, "is_member": False}, {**free, "is_member": False}, True),  # after leaving
+            (self.bot.id, muted, free, False), (self.bot.id, free, muted, False),
+            (43, muted, {**muted, "is_member": False}, False), (99, muted, {**muted, "is_member": False}, False),
+        )):
+            with self.subTest(index=index):
+                self.onboarding.note_restriction_changed.reset_mock()
+                await self.dispatcher.feed_update(self.bot, Update.model_validate({
+                    "update_id": 500 + index, "chat_member": {
+                        "chat": {"id": -100, "type": "supergroup"},
+                        "from": {"id": actor, "is_bot": actor == self.bot.id, "first_name": "Actor"},
+                        "date": int(datetime.now(timezone.utc).timestamp()),
+                        "old_chat_member": old, "new_chat_member": new,
+                    },
+                }))
+                self.assertEqual(self.onboarding.note_restriction_changed.call_count, int(noted))
+
     async def test_kicked_status_is_forwarded_separately_from_voluntary_departure(self) -> None:
         user = {"id": 43, "is_bot": False, "first_name": "Member"}
         update = Update.model_validate({"update_id": 41, "chat_member": {
