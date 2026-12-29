@@ -22,6 +22,13 @@ logger.addHandler(logging.NullHandler())
 _BACKGROUND_RETRY_DELAYS_SECONDS = (0.5, 1.5)
 
 
+def _format_error_reason(error: Exception) -> str:
+    detail = str(error).strip()
+    if detail:
+        return f"{type(error).__name__}: {detail}"
+    return type(error).__name__
+
+
 async def _run_background_operation(
     name: str,
     operation: Callable[[], Awaitable[object]],
@@ -35,12 +42,13 @@ async def _run_background_operation(
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            reason = _format_error_reason(error)
             if attempt >= len(retry_delays):
                 logger.warning(
                     "verification_expiry_worker.%s_deferred attempts=%s reason=%s",
                     name,
                     attempt + 1,
-                    error,
+                    reason,
                 )
                 return False
             delay = retry_delays[attempt]
@@ -49,7 +57,7 @@ async def _run_background_operation(
                 name,
                 attempt + 1,
                 delay,
-                error,
+                reason,
             )
             await asyncio.sleep(delay)
     return False

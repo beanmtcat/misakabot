@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import Literal, TypeVar, cast
 
 import httpx2
 from google.genai import types as genai_types
+from httpcore2 import Origin as CoreOrigin
+from httpcore2 import Request as CoreRequest
+from httpcore2 import Response as CoreResponse
+from httpcore2._async.http_proxy import AsyncHTTPProxy, AsyncTunnelHTTPConnection
+from httpcore2._async.interfaces import AsyncConnectionInterface
+from httpcore2._synchronization import AsyncShieldCancellation
 from openai import AsyncOpenAI
+from typing_extensions import override
 from pydantic import BaseModel
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, ToolOutput
 from pydantic_ai.models import Model
@@ -38,6 +46,121 @@ class ModelBundle:
     async def aclose(self) -> None:
         if self._http_client is not None:
             await self._http_client.aclose()
+
+
+class _ClosingTunnelConnection(AsyncConnectionInterface):
+    """Wrap httpcore2's AsyncTunnelHTTPConnection so a failed or cancelled
+    CONNECT / TLS upgrade closes the underlying proxy connection instead of
+    leaving an ACTIVE proxy socket permanently pinned in the connection pool."""
+
+    def __init__(self, inner: AsyncTunnelHTTPConnection) -> None:
+        self._inner: AsyncTunnelHTTPConnection = inner
+
+    @override
+    async def handle_async_request(self, request: CoreRequest) -> CoreResponse:
+        if bool(getattr(self._inner, "_connected", False)):
+            return await self._inner.handle_async_request(request)
+        try:
+            return await self._inner.handle_async_request(request)
+        except BaseException:
+            if not bool(getattr(self._inner, "_connected", False)):
+                with AsyncShieldCancellation():
+                    try:
+                        await self._inner.aclose()
+                    except Exception:
+                        pass
+            raise
+
+    @override
+    def can_handle_request(self, origin: CoreOrigin) -> bool:
+        return self._inner.can_handle_request(origin)
+
+    @override
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    @override
+    def info(self) -> str:
+        return self._inner.info()
+
+    @override
+    def is_connected(self) -> bool:
+        return self._inner.is_connected()
+
+    @override
+    def is_available(self) -> bool:
+        return self._inner.is_available()
+
+    @override
+    def has_expired(self) -> bool:
+        return self._inner.has_expired()
+
+    @override
+    def is_idle(self) -> bool:
+        return self._inner.is_idle()
+
+    @override
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
+    @override
+    def can_multiplex(self) -> bool:
+        fn = getattr(self._inner, "can_multiplex", None)
+        return bool(fn()) if callable(fn) else False
+
+    @override
+    def __repr__(self) -> str:
+        return repr(self._inner)
+
+
+def _install_safe_tunnel_closing(transport: object) -> None:
+    """Wrap AsyncHTTPProxy.create_connection so failed HTTPS tunnels are closed."""
+    pool = getattr(transport, "_pool", None)
+    if not isinstance(pool, AsyncHTTPProxy):
+        return
+    original_create_connection = pool.create_connection
+
+    def _safe_create_connection(origin: CoreOrigin) -> AsyncConnectionInterface:
+        conn = original_create_connection(origin)
+        if isinstance(conn, AsyncTunnelHTTPConnection):
+            return _ClosingTunnelConnection(conn)
+        return conn
+
+    setattr(pool, "create_connection", _safe_create_connection)
+
+
+def build_httpx2_client(
+    *,
+    timeout: float | httpx2.Timeout,
+    transport: httpx2.AsyncBaseTransport | None = None,
+    limits: httpx2.Limits | None = None,
+    proxy: str | httpx2.URL | httpx2.Proxy | None = None,
+    trust_env: bool = True,
+) -> httpx2.AsyncClient:
+    """Create an httpx2.AsyncClient hardened against httpcore2 HTTPS-proxy pool leaks."""
+    client = (
+        httpx2.AsyncClient(
+            timeout=timeout,
+            trust_env=trust_env,
+            transport=transport,
+            proxy=proxy,
+        )
+        if limits is None
+        else httpx2.AsyncClient(
+            timeout=timeout,
+            trust_env=trust_env,
+            transport=transport,
+            limits=limits,
+            proxy=proxy,
+        )
+    )
+    _install_safe_tunnel_closing(getattr(client, "_transport", None))
+    mounts_obj: object = getattr(client, "_mounts", None)
+    if isinstance(mounts_obj, Mapping):
+        mounts = cast(Mapping[object, object], mounts_obj)
+        for mounted in mounts.values():
+            _install_safe_tunnel_closing(mounted)
+    return client
 
 
 def build_structured_agent(
@@ -119,9 +242,8 @@ def _build_google_native_bundle(
 ) -> ModelBundle:
     if not (api_key and model_name):
         raise RuntimeError("GEMINI_API_KEY and GEMINI_MODEL/CHAT_LLM_MODEL are required for Gemini")
-    http_client = httpx2.AsyncClient(
+    http_client = build_httpx2_client(
         timeout=http_timeout if http_timeout is not None else request_timeout,
-        trust_env=True,
         transport=transport,
     )
     # Only pass base_url to native GoogleProvider if it is a non-default native URL
@@ -167,9 +289,8 @@ def _build_openai_compatible_bundle(
         raise RuntimeError(
             f"Base URL, API key and model are required for provider={provider_name}"
         )
-    http_client = httpx2.AsyncClient(
+    http_client = build_httpx2_client(
         timeout=request_timeout,
-        trust_env=True,
         transport=transport,
     )
     # Disable unbounded OpenAI SDK retries; total budget is enforced at Agent run level.

@@ -67,3 +67,15 @@ class BackgroundOperationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(completed)
         self.assertEqual(operation.await_count, 3)
+
+    async def test_empty_message_exception_logs_class_name(self) -> None:
+        operation = AsyncMock(side_effect=TimeoutError())
+
+        with (
+            patch("misakabot.workers.asyncio.sleep", new=AsyncMock()),
+            self.assertLogs("misakabot.workers", level="WARNING") as logs,
+        ):
+            completed = await _run_background_operation("memory_extraction", operation, retry_delays=())
+
+        self.assertFalse(completed)
+        self.assertTrue(any("reason=TimeoutError" in line for line in logs.output))
