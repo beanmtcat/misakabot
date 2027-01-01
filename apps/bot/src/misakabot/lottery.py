@@ -52,6 +52,7 @@ ACTIVITY_WINDOW_DAYS = 30
 CLAIM_HOURS = 48
 MAX_WINNERS = 50
 MAX_PRIZE_CHARS = 100
+MAX_DESCRIPTION_CHARS = 1000
 MIN_DURATION = timedelta(minutes=10)
 MAX_DURATION = timedelta(days=30)
 CARD_REFRESH_SECONDS = 10.0
@@ -75,6 +76,7 @@ USAGE = (
     "用法：/lottery <名额> <时长或人数> <奖品>\n"
     "满人开奖：/lottery 3 100人 VPS 一台（第 100 人报名后立即抽 3 人）\n"
     "定时开奖：/lottery 3 2h VPS 一台（2 小时后抽 3 人）\n"
+    "奖品描述：第一行写奖品名（最多 100 字），换行后可附详细说明（最多 1000 字，保留换行）。\n"
     "时长支持 30m、2h、3d（10 分钟到 30 天），名额 1 到 50。\n"
     "取消报名中的抽奖：/lottery cancel\n"
     "查看并补发未送达的领奖通知：/lottery notify\n"
@@ -95,6 +97,7 @@ _ALREADY_OPEN = "本群已有报名中的抽奖，请等它开奖，或先用 /l
 _DURATION_RE = re.compile(r"([0-9]{1,5})(m|分钟|分|h|小时|d|天)", re.IGNORECASE)
 _TARGET_RE = re.compile(r"([0-9]{1,7})人")
 _CHATTER_RE = re.compile(r"(?:我要?)?(?:参加|参与)?(?:抽奖|参加|参与)[了啦呀啊吧\s!！。.~～]*")
+_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 
 class LotteryGateway(Protocol):
@@ -111,6 +114,7 @@ class LotteryPlan:
     duration: timedelta | None
     prize: str
     target_entries: int | None = None
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,7 @@ class Lottery:
     card_attempts: int
     # How often a late edit put the join button back after the lottery had ended.
     card_reopened: int
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,7 +154,9 @@ class Entry:
 
 
 def parse_lottery_command(argument: str) -> LotteryPlan:
-    parts = argument.split(maxsplit=2)
+    normalized = argument.replace("\r\n", "\n").replace("\r", "\n").strip()
+    first_line, _, raw_description = normalized.partition("\n")
+    parts = first_line.split(maxsplit=2)
     if len(parts) != 3:
         raise LotteryError(USAGE)
     raw_count, raw_duration, raw_prize = parts
@@ -161,7 +168,15 @@ def parse_lottery_command(argument: str) -> LotteryPlan:
         raise LotteryError(f"中奖名额必须在 1 到 {MAX_WINNERS} 之间。")
     prize = " ".join(raw_prize.split())
     if len(prize) > MAX_PRIZE_CHARS:
-        raise LotteryError(f"奖品说明不能超过 {MAX_PRIZE_CHARS} 个字。")
+        raise LotteryError(f"奖品名称不能超过 {MAX_PRIZE_CHARS} 个字；详细描述请换行写在第二行起。")
+    desc_lines = [line.rstrip() for line in raw_description.splitlines()]
+    while desc_lines and not desc_lines[0]:
+        _ = desc_lines.pop(0)
+    while desc_lines and not desc_lines[-1]:
+        _ = desc_lines.pop()
+    description = _BLANK_LINES_RE.sub("\n\n", "\n".join(desc_lines))
+    if len(description) > MAX_DESCRIPTION_CHARS:
+        raise LotteryError(f"奖品描述不能超过 {MAX_DESCRIPTION_CHARS} 个字。")
     if raw_duration.endswith("人"):
         target_match = _TARGET_RE.fullmatch(raw_duration)
         target = int(target_match.group(1)) if target_match else 0
@@ -169,7 +184,7 @@ def parse_lottery_command(argument: str) -> LotteryPlan:
             raise LotteryError(f"满员人数必须是 1 到 {MAX_TARGET_ENTRIES} 之间的整数，例如 100人。")
         if target < winner_count:
             raise LotteryError(f"满员人数（{target} 人）不能小于中奖名额（{winner_count} 人）。")
-        return LotteryPlan(winner_count, None, prize, target)
+        return LotteryPlan(winner_count, None, prize, target, description)
     if match is None:
         raise LotteryError(USAGE)
     amount, unit = int(match.group(1)), match.group(2).casefold()
@@ -181,7 +196,7 @@ def parse_lottery_command(argument: str) -> LotteryPlan:
         duration = timedelta(minutes=amount)
     if not MIN_DURATION <= duration <= MAX_DURATION:
         raise LotteryError("抽奖时长必须在 10 分钟到 30 天之间。")
-    return LotteryPlan(winner_count, duration, prize)
+    return LotteryPlan(winner_count, duration, prize, description=description)
 
 
 def is_lottery_chatter(text: str) -> bool:
@@ -292,6 +307,7 @@ class LotteryService:
             entry_count=database_integer(row["entry_count"]),
             card_attempts=database_integer(row["card_attempts"]),
             card_reopened=database_integer(row["card_reopened"]),
+            description=str(row["prize_description"] or ""),
         )
 
     def _get(self, lottery_id: int) -> Lottery | None:
@@ -602,13 +618,13 @@ class LotteryService:
             if connection.execute(
                 """
                 INSERT INTO lotteries(
-                    chat_id, prize, winner_count, created_by, status, created_at, ends_at,
+                    chat_id, prize, prize_description, winner_count, created_by, status, created_at, ends_at,
                     target_entries, announced, activity_frozen
-                ) VALUES (%s, %s, %s, %s, 'open', %s, %s, %s, 0, 1)
+                ) VALUES (%s, %s, %s, %s, %s, 'open', %s, %s, %s, 0, 1)
                 ON CONFLICT DO NOTHING
                 """,
                 (
-                    chat_id, plan.prize, plan.winner_count, created_by, now.isoformat(),
+                    chat_id, plan.prize, plan.description, plan.winner_count, created_by, now.isoformat(),
                     None if plan.duration is None else (now + plan.duration).isoformat(),
                     plan.target_entries,
                 ),
@@ -1803,8 +1819,10 @@ class LotteryService:
             progress = (
                 f"开奖时间：{self._local(lottery.ends_at)}（{self._tz.key}）\n已参加：{entrants} 人"
             )
+        description = f"{html.escape(lottery.description)}\n\n" if lottery.description else ""
         return (
             f"🎁 <b>抽奖：{html.escape(lottery.prize)}</b>\n\n"
+            f"{description}"
             f"中奖名额：{lottery.winner_count} 人\n"
             f"{progress}\n\n"
             f"参加条件：发布前入群满 {MIN_JOINED_DAYS} 天，且发布前 {ACTIVITY_WINDOW_DAYS} 天内"

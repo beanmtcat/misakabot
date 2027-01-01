@@ -57,6 +57,28 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(LotteryError):
                 _ = parse_lottery_command(bad)
 
+    def test_multiline_prize_description(self) -> None:
+        timed = parse_lottery_command(
+            "3 2h DMIT  Pro 月付一台\r\n\r\n  - 配置：2C2G  \r\n\r\n\r\n\r\n  - 说明：不可折现 \n\n"
+        )
+        self.assertEqual(
+            timed,
+            LotteryPlan(3, timedelta(hours=2), "DMIT Pro 月付一台", None, "  - 配置：2C2G\n\n  - 说明：不可折现"),
+        )
+        target = parse_lottery_command("2 100人 礼品卡\n中奖后私聊发兑换码\n仅限本人使用")
+        self.assertEqual(
+            target,
+            LotteryPlan(2, None, "礼品卡", 100, "中奖后私聊发兑换码\n仅限本人使用"),
+        )
+        self.assertEqual(parse_lottery_command("1 2h 奖品\n   \n  "), LotteryPlan(1, timedelta(hours=2), "奖品"))
+        self.assertEqual(
+            parse_lottery_command("1 2h 奖品\n" + "描" * 1000).description,
+            "描" * 1000,
+        )
+        for bad in ("3 2h\n奖品", "3 100人\n奖品", "1 2h 奖品\n" + "描" * 1001):
+            with self.subTest(bad=bad), self.assertRaises(LotteryError):
+                _ = parse_lottery_command(bad)
+
     def test_chatter(self) -> None:
         for text in ("抽奖", "参加！", "我要抽奖", "参加抽奖", " 参与 "):
             self.assertTrue(is_lottery_chatter(text), text)
@@ -1891,6 +1913,50 @@ class LotteryTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_awaited_once()
         self.assertIsNotNone(self._card(lottery_id, "message_id"))
 
+    async def test_prize_description_is_shown_on_card_only_and_preserved(self) -> None:
+        self._regular(10)
+        description = "配置：<b>2C2G</b> & 1T 流量\n说明：私聊提供邮箱发放"
+        plan = LotteryPlan(1, timedelta(hours=2), "DMIT Pro", description=description)
+        lottery_id = await self._open(plan)
+
+        initial_card = str(self.bot.send_message.await_args.args[1])
+        self.assertIn("🎁 <b>抽奖：DMIT Pro</b>\n\n配置：&lt;b&gt;2C2G&lt;/b&gt; &amp; 1T 流量\n说明：私聊提供邮箱发放\n\n中奖名额：", initial_card)
+
+        _ = await self._join(lottery_id, 10)
+        await asyncio.sleep(0.1)
+        refreshed_card = str(self.bot.edit_message_text.await_args.args[0])
+        self.assertIn("配置：&lt;b&gt;2C2G&lt;/b&gt; &amp; 1T 流量\n说明：私聊提供邮箱发放", refreshed_card)
+
+        await self.service.repost(CHAT)
+        reposted_card = str(self.bot.send_message.await_args.args[1])
+        self.assertIn("配置：&lt;b&gt;2C2G&lt;/b&gt; &amp; 1T 流量\n说明：私聊提供邮箱发放", reposted_card)
+
+        self.now += timedelta(hours=3)
+        self.bot.send_message.reset_mock()
+        self.bot.edit_message_text.reset_mock()
+        _ = await self.service.run_due()
+        result_text = str(self.bot.send_message.await_args.args[1])
+        self.assertIn("🎉 <b>开奖：DMIT Pro</b>", result_text)
+        self.assertNotIn("2C2G", result_text)
+        closed_card = str(self.bot.edit_message_text.await_args.args[0])
+        self.assertIn("配置：&lt;b&gt;2C2G&lt;/b&gt; &amp; 1T 流量", closed_card)
+
+        self.bot.send_message.reset_mock()
+        self.assertIn("领奖成功", await self._claim(lottery_id, 10))
+        _ = await self.service.run_due()
+        notice_text = str(self.bot.send_message.await_args.args[1])
+        self.assertIn("奖品：DMIT Pro", notice_text)
+        self.assertNotIn("2C2G", notice_text)
+
+    async def test_max_length_prize_and_description_stay_within_telegram_limit(self) -> None:
+        plan = LotteryPlan(50, timedelta(hours=2), "奖" * 100, description="说" * 1000)
+        _ = await self._open(plan)
+        open_card = str(self.bot.send_message.await_args.args[1])
+        self.assertLessEqual(telegram_html_visible_length(open_card), 4096)
+        await self.service.cancel(CHAT, CREATOR)
+        closed_card = str(self.bot.edit_message_text.await_args.args[0])
+        self.assertLessEqual(telegram_html_visible_length(closed_card), 4096)
+
 
 @requires_postgres
 class PostgresLotteryTests(LotteryTests):
@@ -1941,7 +2007,7 @@ async def _check_upgrade(case: LotteryTests) -> None:
     case.assertEqual(case._statuses(), {50: "claimed", 51: "won", 52: "entered"})
     lottery = case.service._get(2)
     assert lottery is not None
-    case.assertEqual((lottery.ends_at, lottery.target_entries), (deadline, None))
+    case.assertEqual((lottery.ends_at, lottery.target_entries, lottery.description), (deadline, None, ""))
     case.assertEqual([case._card(item, "entry_count") for item in (1, 2)], [2, 1])
     case.assertTrue((await case.service.claim(1, CHAT, 51, 101))[1])
     case.assertIn("参加成功", await case.service.join(2, CHAT, 60, "x", None, 102))
@@ -1973,6 +2039,28 @@ class SqliteLotteryUpgradeTests(LotteryTests):
         """)
         connection.close()
         await _check_upgrade(self)
+
+    async def test_upgrade_from_post_target_schema_without_prize_description(self) -> None:
+        connection = sqlite3.connect(self.repo.database_path)
+        connection.executescript("""
+            DROP TABLE lotteries;
+            CREATE TABLE lotteries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER,
+                result_message_id INTEGER, prize TEXT NOT NULL, winner_count INTEGER NOT NULL,
+                created_by INTEGER NOT NULL, status TEXT NOT NULL, announced INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, ends_at TEXT, target_entries INTEGER,
+                round INTEGER NOT NULL DEFAULT 0, activity_frozen INTEGER NOT NULL DEFAULT 0,
+                card_closed INTEGER NOT NULL DEFAULT 0, announce_token TEXT, announce_lease_until TEXT);
+            INSERT INTO lotteries(id, chat_id, message_id, prize, winner_count, created_by, status, created_at, ends_at)
+                VALUES (1, -100, 100, '旧奖品', 1, 1, 'open', '2026-12-24T12:00:00+00:00', '2026-12-24T14:00:00+00:00');
+        """)
+        connection.close()
+        self.repo.initialize()
+        self.repo.initialize()
+        lottery = self.service._get(1)
+        assert lottery is not None
+        self.assertEqual(lottery.prize, "旧奖品")
+        self.assertEqual(lottery.description, "")
 
 
 # The upgrade classes only add one case; do not repeat the inherited SQLite ones.
@@ -2033,6 +2121,19 @@ class LotteryRoutingTests(unittest.IsolatedAsyncioTestCase):
         lottery = self.lottery.open_lottery(CHAT)
         assert lottery is not None
         self.assertEqual(lottery.prize, "B")
+
+    async def test_multiline_command_routes_prize_description(self) -> None:
+        actions = await self._message(
+            "/lottery 1 2h DMIT Pro 月付一台\n配置：2C2G / 1T 流量\n说明：不可折现", CREATOR, 31
+        )
+        self.assertEqual(actions, ["SendMessage", "DeleteMessage"])
+        lottery = self.lottery.open_lottery(CHAT)
+        assert lottery is not None
+        self.assertEqual(lottery.prize, "DMIT Pro 月付一台")
+        self.assertEqual(lottery.description, "配置：2C2G / 1T 流量\n说明：不可折现")
+        sent = self.session.await_args_list[0].args[1]
+        self.assertIsInstance(sent, SendMessage)
+        self.assertIn("配置：2C2G / 1T 流量\n说明：不可折现", sent.text)
 
     async def test_command_chatter_and_button(self) -> None:
         self.assertEqual(await self._message("抽奖", 42), [])

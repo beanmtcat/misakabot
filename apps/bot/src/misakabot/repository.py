@@ -677,6 +677,7 @@ class AuditRepository(VerificationStore):
                     message_id INTEGER,
                     result_message_id INTEGER,
                     prize TEXT NOT NULL,
+                    prize_description TEXT NOT NULL DEFAULT '',
                     winner_count INTEGER NOT NULL,
                     created_by INTEGER NOT NULL,
                     status TEXT NOT NULL,
@@ -875,6 +876,10 @@ class AuditRepository(VerificationStore):
                     )
                     """
                 )
+            if "prize_description" not in lottery_columns:
+                _ = connection.execute(
+                    "ALTER TABLE lotteries ADD COLUMN prize_description TEXT NOT NULL DEFAULT ''"
+                )
             _ = connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_moderation_events_member_time
@@ -904,6 +909,7 @@ class AuditRepository(VerificationStore):
                     message_id INTEGER,
                     result_message_id INTEGER,
                     prize TEXT NOT NULL,
+                    prize_description TEXT NOT NULL DEFAULT '',
                     winner_count INTEGER NOT NULL,
                     created_by INTEGER NOT NULL,
                     status TEXT NOT NULL,
@@ -4698,6 +4704,7 @@ CREATE TABLE IF NOT EXISTS lottery_commands (
 );
 ALTER TABLE lotteries ADD COLUMN IF NOT EXISTS unopened_notice INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE lotteries ADD COLUMN IF NOT EXISTS entry_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE lotteries ADD COLUMN IF NOT EXISTS prize_description TEXT NOT NULL DEFAULT '';
 UPDATE lotteries SET entry_count=(
     SELECT COUNT(*) FROM lottery_entries WHERE lottery_entries.lottery_id=lotteries.id
 ) WHERE entry_count=0 AND EXISTS (SELECT 1 FROM lottery_entries WHERE lottery_entries.lottery_id=lotteries.id);
